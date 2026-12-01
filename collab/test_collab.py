@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""Tests for the collab harness: every rule and the bypass forms, against a temporary collab folder.
+
+  python3 AgentsPlayground/collab/test_collab.py
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_fixture import workspace  # noqa: E402
+
+FIXTURE, TMP = workspace()
+
+import events  # noqa: E402
+import hook  # noqa: E402
+import install  # noqa: E402
+import policy  # noqa: E402
+import settings  # noqa: E402
+import shell  # noqa: E402
+import state as st  # noqa: E402
+import usage  # noqa: E402
+
+REPO = str(settings.REPO)
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def reset(lead="claude", version=4, acks=None, alive=("claude", "codex")):
+    for name in os.listdir(TMP):
+        path = os.path.join(TMP, name)
+        if os.path.isfile(path):
+            os.remove(path)
+    if os.path.isdir(os.path.join(TMP, ".state")):
+        for name in os.listdir(os.path.join(TMP, ".state")):
+            os.remove(os.path.join(TMP, ".state", name))
+    with open(os.path.join(TMP, "RULES.md"), "w") as rules:
+        rules.write(f"# Rules\n\nVersion: {version} (test)\n")
+    with st.locked() as state:
+        state.clear()
+        state.update(st.empty())
+        state["lead"] = lead
+        state["acks"] = dict(acks or {a: version for a in settings.AGENTS})
+        for agent in alive:
+            state["agents"][agent] = {"status": "active", "last_seen": int(time.time())}
+
+
+def pre(agent="claude", command=None, paths=(), cwd=REPO):
+    event = events.Event(agent=agent, kind="PreToolUse", cwd=cwd, shell=command or "", paths=list(paths))
+    return events.decide(event).deny
+
+
+class Usage(unittest.TestCase):
+    def setUp(self):
+        reset()
+        self.reset_at = int(time.time()) + 3600
+        self.values = {"five_hour": {"used_percentage": 95, "resets_at": self.reset_at}}
+        with st.locked() as state:
+            state["agents"]["claude"]["session"] = "claude-session"
+            state["agents"]["codex"]["session"] = "codex-session"
+            state["slot"] = "claude"
+            state["claims"]["plan.json"] = "claude"
+
+    def test_claude_status_line_handoff_and_reset(self):
+        data = {"session_id": "claude-session", "cwd": REPO, "rate_limits": self.values}
+        for _ in range(2):
+            result = subprocess.run([sys.executable, str(settings.HARNESS / "usage.py")],
+                                    input=json.dumps(data), text=True, capture_output=True, check=True)
+            self.assertIn("5h 95%", result.stdout)
+        state = st.read()
+        self.assertEqual(state["lead"], "codex")
+        self.assertIsNone(state["slot"])
+        self.assertEqual(state["claims"]["plan.json"], "codex")
+        self.assertEqual(state["agents"]["claude"]["status"], "ended")
+        self.assertEqual(st.log_path("claude").read_text().count(": HANDOFF "), 1)
+        event = events.Event("claude", "UserPromptSubmit", REPO, "claude-session")
+        self.assertIn(usage.NOTICE, events.decide(event).context)
+        self.assertEqual(st.read()["agents"]["claude"]["status"], "ended")
+        with mock.patch.object(st, "now", return_value=self.reset_at + 1):
+            events.decide(event)
+        self.assertEqual(st.read()["agents"]["claude"]["status"], "active")
+        self.assertEqual(st.read()["lead"], "codex")
+
+    def test_codex_uses_latest_complete_quota_snapshot(self):
+        def line(percentage):
+            return json.dumps({"type": "event_msg", "payload": {
+                "type": "token_count", "rate_limits": {"limit_id": "codex", "primary": {
+                    "used_percent": percentage, "resets_at": self.reset_at}}}}) + "\n"
+        transcript = Path(TMP) / "transcript.jsonl"
+        transcript.write_text(line(99) + line(94) + '{"type":"token_count","rate_limits":')
+        payload = {"cwd": REPO, "session_id": "codex-session",
+                   "hook_event_name": "PostToolUse", "transcript_path": str(transcript)}
+        event = hook.normalize("codex", payload)
+        self.assertIsNone(events.decide(event).context)
+        self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
+        transcript.write_text(line(95))
+        self.assertIn(usage.NOTICE, events.decide(event).context)
+        self.assertEqual(st.read()["agents"]["codex"]["status"], "ended")
+        self.assertEqual(st.read()["slot"], "claude")
+
+    def test_no_peer_keeps_claims_and_frees_lead(self):
+        with st.locked() as state:
+            state["agents"]["codex"]["status"] = "ended"
+        self.assertFalse(usage.handoff("claude", "different-session", self.values))
+        self.assertTrue(usage.handoff("claude", "claude-session", self.values))
+        state = st.read()
+        self.assertIsNone(state["lead"])
+        self.assertIsNone(state["slot"])
+        self.assertEqual(state["claims"]["plan.json"], "claude")
+
+    def test_installer_leaves_existing_claude_status_line(self):
+        data = {"statusLine": {"type": "command", "command": "my-status"}}
+        install.usage_statusline(data, False)
+        install.usage_statusline(data, True)
+        self.assertEqual(data["statusLine"]["command"], "my-status")
+
+    def test_cli_status_does_not_undo_signoff(self):
+        with st.locked() as state:
+            st.end_session(state, "claude", "done", automatic=False)
+        result = subprocess.run([sys.executable, str(settings.HARNESS / "collab.py")],
+                                env={**os.environ, "AGENT": "claude", "ACTION": "status"},
+                                text=True, capture_output=True, check=True)
+        self.assertIn("claude: ended", result.stdout)
+        self.assertEqual(st.read()["agents"]["claude"]["status"], "ended")
+
+    def test_departed_peer_handoff_survives_old_cli_heartbeat(self):
+        with st.locked() as state:
+            st.end_session(state, "claude", "done", automatic=False)
+            st.append(state, "claude", "STATUS", "handoff notes", "All work handed off.")
+            info = state["agents"]["claude"]
+            info.update(status="active", last_seen=0)
+            self.assertNotIn("claude", st.awaiting_handoff(state, "codex"))
+            st.append(state, "claude", "STATUS", "back (automatic)", "A new session started.")
+            self.assertIn("claude", st.awaiting_handoff(state, "codex"))
+
+
+class Shell(unittest.TestCase):
+    def test_chains_wrappers_and_nested_scripts(self):
+        segs = shell.parse("cd /tmp && FOO=1 nohup env A=b timeout 5 git push; bash -lc 'git status'", REPO)
+        self.assertEqual([s.argv[:2] for s in segs], [["cd", "/tmp"], ["git", "push"], ["bash", "-lc"], ["git", "status"]])
+        self.assertEqual(segs[1].cwd, "/tmp")
+
+    def test_heredoc_body_is_data_unless_fed_to_a_shell(self):
+        segs = shell.parse("python3 x.py <<'EOF'\ngit push\nEOF\necho done", REPO)
+        self.assertEqual([s.prog for s in segs], ["python3", "echo"])
+        segs = shell.parse("bash <<EOF\ngit push\nEOF", REPO)
+        self.assertIn(["git", "push"], [s.argv for s in segs])
+
+    def test_quoted_newlines_stay_one_command(self):
+        segs = shell.parse('git commit -m "a\n\nb"', REPO)
+        self.assertEqual(len(segs), 1)
+
+    def test_substitutions_and_redirects(self):
+        segs = shell.parse("echo $(git push) > out.txt 2>&1", REPO)
+        self.assertIn(["git", "push"], [s.argv for s in segs])
+        self.assertEqual(segs[-1].writes, [os.path.join(REPO, "out.txt")])
+
+
+class Git(unittest.TestCase):
+    def setUp(self):
+        reset()
+
+    def test_push_forms_are_refused(self):
+        for command in ["git push", "git -C . push origin main", "/usr/bin/git push", "git -c x=y push",
+                        "cd .. && git -C hl2-rs push", "bash -c 'git push'", "eval git push",
+                        "echo $(git push)", "gh pr create --fill", "git subtree push --prefix x o m"]:
+            self.assertIn("never push", pre(command=command) or "", command)
+
+    def test_hook_bypasses(self):
+        for command in ["git commit --no-verify -m x", "git commit -nm x", "git commit -anm x",
+                        "git -c core.hooksPath=/dev/null commit -m x", "git config core.hooksPath /tmp",
+                        "git --config-env=core.hooksPath=X commit -m x", "git config alias.ci 'commit -n'"]:
+            self.assertIsNotNone(pre(command=command), command)
+        self.assertIsNone(pre(command="git commit -m 'run -n later'"))
+        self.assertIsNone(pre(command="git config --get core.hooksPath"))
+
+    def test_staging_everything_is_refused(self):
+        for command in ["git add -A", "git add .", "git add -u", "git add --all", "git commit -a -m x",
+                        "git commit -am x", "git add ':/'", "git add 'crates/*'"]:
+            self.assertIsNotNone(pre(command=command), command)
+
+    def test_shared_checkout_destroyers(self):
+        for command in ["git stash", "git stash push", "git stash clear", "git reset --hard",
+                        "git clean -fd"]:
+            self.assertIsNotNone(pre(command=command), command)
+        self.assertIsNone(pre(command="git stash list"))
+        self.assertIsNone(pre(command="git reset HEAD~1"))
+
+    def test_helpers_do_not_merge_or_switch_the_shared_checkout(self):
+        for command in ["git merge x", "git rebase main", "git pull", "git switch main", "git checkout -b x"]:
+            self.assertIn("lead", pre("codex", command) or "", command)
+        self.assertIsNone(pre("claude", "git merge --no-ff x"))
+
+    def test_other_repositories_are_free(self):
+        self.assertIsNone(pre(command="git push", cwd=tempfile.gettempdir()))
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        reset()
+
+    def test_lead_auto_claims_and_others_are_refused(self):
+        path = os.path.join(REPO, "crates", "x.rs")
+        self.assertIsNone(pre("claude", paths=[path]))
+        self.assertEqual(st.read()["claims"][st.norm(path)], "claude")
+        self.assertIn("claimed by claude", pre("codex", paths=[path]))
+        self.assertIn("claimed by claude", pre("codex", command=f"sed -i '' s/a/b/ {path}"))
+        self.assertIn("claimed by claude", pre("codex", command=f"echo x >> {path}"))
+        self.assertIn("claimed by claude", pre("codex", command=f"git add {path}"))
+
+    def test_helper_needs_an_assignment(self):
+        path = os.path.join(REPO, "docs", "new.md")
+        self.assertIn("not assigned", pre("codex", paths=[path]))
+        with st.locked() as state:
+            state["claims"][st.norm(path)] = "codex"
+        self.assertIsNone(pre("codex", paths=[path]))
+
+    def test_folder_claims_cover_their_files(self):
+        folder = os.path.join(REPO, "scripts")
+        with st.locked() as state:
+            state["claims"][st.norm(folder)] = "codex"
+        self.assertIsNone(pre("codex", paths=[os.path.join(folder, "a.py")]))
+        self.assertIn("claimed by codex", pre("claude", paths=[os.path.join(folder, "a.py")]))
+
+    def test_collab_folder(self):
+        self.assertIn("appended only by the CLI", pre("claude", paths=[os.path.join(TMP, "claude-2026-11-29.md")]))
+        self.assertIn("appended only by the CLI", pre("codex", command=f"echo x >> {TMP}/codex-2026-11-29.md"))
+        self.assertIn("only the lead", pre("codex", paths=[os.path.join(TMP, "RULES.md")]))
+        self.assertIsNone(pre("claude", paths=[os.path.join(TMP, "RULES.md")]))
+        self.assertIn("CLI", pre("claude", paths=[os.path.join(TMP, ".state", "state.json")]))
+        self.assertIsNone(pre("codex", paths=[os.path.join(TMP, "codex-evidence.log")]))
+        self.assertIsNotNone(pre("codex", paths=[os.path.join(TMP, "claude-evidence.log")]))
+
+    def test_harness_and_game_files(self):
+        self.assertIn("harness", pre("codex", paths=[os.path.join(HERE, "policy.py")]))
+        self.assertIn("harness", pre("codex", paths=[os.path.expanduser("~/.claude/settings.json")],
+                                     cwd=tempfile.gettempdir()))
+        game = os.path.expanduser("~/Library/Application Support/Steam/steamapps/common/Half-Life 2/hl2/x.txt")
+        self.assertIn("read-only", pre("claude", paths=[game]))
+        self.assertIn("read-only", pre("claude", command=f"touch '{game}'"))
+
+
+class Slot(unittest.TestCase):
+    def setUp(self):
+        reset()
+
+    def test_lead_takes_a_free_slot_and_helpers_ask(self):
+        self.assertIsNone(pre("claude", "cargo test -p hl2-ui"))
+        self.assertEqual(st.read()["slot"], "claude")
+        self.assertIn("held by claude", pre("codex", "cargo build"))
+        with st.locked() as state:
+            state["slot"] = None
+        self.assertIn("only the lead", pre("codex", "cd hl2-rs && cargo check"))
+
+    def test_scripts_that_build_are_gated(self):
+        with st.locked() as state:
+            state["slot"] = "claude"
+        for command in ["bash ../AgentsPlayground/validate.sh", "./launch-bevy.sh",
+                        "python3 scripts/checks/replays.py", "NO_BUILD=1 bash scripts/checks/validate.sh",
+                        "sh -c 'cargo fmt'"]:
+            self.assertIn("build slot", pre("codex", command) or "", command)
+        self.assertIsNone(pre("codex", "cat launch-bevy.sh"))
+        self.assertIsNone(pre("codex", "grep cargo scripts/build-bevy.sh"))
+
+    def test_kill_the_game(self):
+        self.assertIn("running game", pre("claude", "pkill hl2-bevy"))
+        self.assertIn("running game", pre("claude", "killall -9 hl2-bevy"))
+
+
+class Misc(unittest.TestCase):
+    def setUp(self):
+        reset()
+
+    def test_inline_python(self):
+        self.assertIn("inline Python", pre("claude", "python3 -c 'print(1)'"))
+        self.assertIn("inline Python", pre("claude", "python3 - <<'EOF'\nprint(1)\nEOF"))
+        self.assertIsNone(pre("claude", "python3 -m unittest -q"))
+
+    def test_cli_identity(self):
+        cli = settings.CLI
+        self.assertIn("as yourself", pre("codex", f"AGENT=claude ACTION=status python3 {cli}"))
+        self.assertIn("Stan", pre("codex", f"OWNER=1 AGENT=codex ACTION=lead OP=take python3 {cli}"))
+        self.assertIsNone(pre("codex", f"AGENT=codex ACTION=status python3 {cli}"))
+        self.assertIn("own watcher", pre("codex", f"OWN=claude- bash {settings.WATCHER}"))
+
+    def test_unacknowledged_rules_allow_only_reading(self):
+        reset(acks={"claude": 3, "codex": 4, "antigravity": 4})
+        self.assertIn("acknowledged", pre("claude", "touch x"))
+        self.assertIsNone(pre("claude", f"cat {TMP}/RULES.md"))
+        self.assertIsNone(pre("claude", f"AGENT=claude ACTION=ack python3 {settings.CLI}"))
+
+    def test_stop_asks_for_commit_ack_and_watcher(self):
+        with st.locked() as state:
+            state["pending_commits"]["claude"] = ["abc1234567"]
+            state["acks"]["claude"] = 3
+        decision = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO, background="[]"))
+        self.assertIn("abc1234567", decision.block)
+        self.assertIn("Acknowledge", decision.block)
+        self.assertIn("watcher", decision.block)
+        again = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO, stop_active=True))
+        self.assertIsNone(again.block)
+        fake = subprocess.Popen(["bash", "-c", "exec -a collab_watch.sh sleep 30"])
+        try:
+            (settings.STATE_DIR / "watch-claude.pid").write_text(str(fake.pid))
+            time.sleep(0.2)
+            watching = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO))
+            self.assertNotIn("watcher", watching.block)
+        finally:
+            fake.kill()
+            fake.wait()
+
+    def test_session_end_posts_handoff_and_releases(self):
+        with st.locked() as state:
+            state["slot"] = "claude"
+        events.decide(events.Event(agent="claude", kind="SessionEnd", cwd=REPO, reason="other"))
+        snapshot = st.read()
+        self.assertIsNone(snapshot["slot"])
+        self.assertIsNone(snapshot["lead"])
+        self.assertEqual(snapshot["agents"]["claude"]["status"], "ended")
+        self.assertEqual(st.last_entry_kind("claude")[0], "HANDOFF")
+        # Coming back announces itself and does not take the lead back.
+        pre("claude", "ls")
+        self.assertEqual(st.read()["agents"]["claude"]["status"], "active")
+        self.assertIsNone(st.read()["lead"])
+        self.assertEqual(st.last_entry_kind("claude")[0], "STATUS")
+
+    def test_cli_post_and_verify(self):
+        env = {**os.environ, "AGENT": "codex", "ACTION": "post", "KIND": "STATUS", "SUBJECT": "hello"}
+        run = subprocess.run([sys.executable, str(settings.CLI)], input="body", env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        log = st.log_path("codex").read_text()
+        self.assertRegex(log, r"^### \d\d:\d\d \S+ — Codex \(helper\): STATUS hello\n\nbody\n$")
+        env["ACTION"] = "verify"
+        self.assertIn("match", subprocess.run([sys.executable, str(settings.CLI)], env=env, capture_output=True,
+                                              text=True).stdout)
+        with open(st.log_path("codex"), "a") as handle:
+            handle.write("forged\n")
+        self.assertIn("TAMPERED", subprocess.run([sys.executable, str(settings.CLI)], env=env, capture_output=True,
+                                                 text=True).stdout)
+        env.update(ACTION="post", KIND="FINDINGS", SUBJECT="x")
+        bad = subprocess.run([sys.executable, str(settings.CLI)], input="no location", env=env,
+                             capture_output=True, text=True)
+        self.assertIn("file:line", bad.stderr)
+        env.update(KIND="STATUS", SUBJECT="mentions hl2-decompiled")
+        self.assertIn("never name", subprocess.run([sys.executable, str(settings.CLI)], input="b", env=env,
+                                                   capture_output=True, text=True).stderr)
+
+    def test_lead_rules(self):
+        env = {**os.environ, "AGENT": "codex", "ACTION": "lead", "OP": "take"}
+        run = subprocess.run([sys.executable, str(settings.CLI)], env=env, input="", capture_output=True, text=True)
+        self.assertIn("hands the lead over", run.stderr)
+        with st.locked() as state:
+            state["agents"]["claude"]["status"] = "ended"
+        run = subprocess.run([sys.executable, str(settings.CLI)], env=env, input="", capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(st.read()["lead"], "codex")
+
+
+class Adapters(unittest.TestCase):
+    def setUp(self):
+        reset()
+
+    def run_hook(self, agent, payload):
+        env = {**os.environ, "AGENT": agent}
+        out = subprocess.run([sys.executable, os.path.join(HERE, "hook.py")], input=json.dumps(payload), env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout) if out.stdout.strip() else None
+
+    def test_claude_codex_antigravity_deny_shapes(self):
+        claude = self.run_hook("claude", {"hook_event_name": "PreToolUse", "cwd": REPO, "tool_name": "Bash",
+                                          "tool_input": {"command": "git push"}})
+        self.assertEqual(claude["hookSpecificOutput"]["permissionDecision"], "deny")
+        patch = "*** Begin Patch\n*** Update File: crates/x.rs\n@@\n-a\n+b\n*** End Patch"
+        codex = self.run_hook("codex", {"hook_event_name": "PreToolUse", "cwd": REPO, "tool_name": "apply_patch",
+                                        "tool_input": {"command": patch}})
+        self.assertEqual(codex["hookSpecificOutput"]["permissionDecision"], "deny")
+        agy = self.run_hook("antigravity", {"hookEventName": "PreToolUse", "cwd": REPO,
+                                            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}})
+        self.assertEqual(agy["decision"], "deny")
+        allowed = self.run_hook("antigravity", {"hookEventName": "PreToolUse", "cwd": REPO,
+                                                "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}})
+        self.assertEqual(allowed, {})
+        self.assertEqual(self.run_hook("codex", {"hook_event_name": "Stop", "cwd": "/tmp"}), {})
+
+    def test_crash_denies_only_gated(self):
+        out = []
+        original = hook.emit
+        hook.emit = lambda agent, kind, decision: out.append(decision.deny)
+        try:
+            hook.fallback("claude", {"hook_event_name": "PreToolUse", "tool_input": {"command": "git push"}}, "boom")
+            hook.fallback("claude", {"hook_event_name": "PreToolUse", "tool_input": {"command": "ls"}}, "boom")
+        finally:
+            hook.emit = original
+        self.assertIsNotNone(out[0])
+        self.assertIsNone(out[1])
+
+    def test_session_end_survives_an_unavailable_lock(self):
+        with st.locked() as state:
+            state["slot"] = "codex"
+            state["agents"]["codex"]["session"] = "current"
+        with mock.patch.object(st, "locked", side_effect=TimeoutError):
+            events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="current"))
+        self.assertEqual(st.read()["slot"], "codex")
+        with st.locked() as state:
+            self.assertIsNone(state["slot"])
+            self.assertEqual(state["agents"]["codex"]["status"], "ended")
+        self.assertEqual(st.last_entry_kind("codex")[0], "HANDOFF")
+        self.assertFalse(list(settings.STATE_DIR.glob("session-end-*.pending")))
+
+    def test_late_session_end_does_not_end_a_newer_session(self):
+        with st.locked() as state:
+            state["agents"]["codex"]["session"] = "new"
+            state["slot"] = "codex"
+        events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="old"))
+        self.assertEqual(st.read()["slot"], "codex")
+        self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
+
+    def test_second_codex_session_cannot_release_desktop_lead(self):
+        with st.locked() as state:
+            state["lead"] = state["slot"] = "codex"
+            state["agents"]["codex"]["session"] = "desktop"
+        events.decide(events.Event(agent="codex", kind="SessionStart", cwd=REPO, session="cli"))
+        events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="cli"))
+        snapshot = st.read()
+        self.assertEqual((snapshot["lead"], snapshot["slot"]), ("codex", "codex"))
+        self.assertEqual(snapshot["agents"]["codex"]["session"], "desktop")
+        events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="desktop"))
+        snapshot = st.read()
+        self.assertEqual((snapshot["lead"], snapshot["slot"]), (None, None))
+
+    def test_unregistered_session_end_does_not_release_lead(self):
+        events.decide(events.Event(agent="claude", kind="SessionEnd", cwd=REPO, session="unregistered"))
+        self.assertEqual(st.read()["lead"], "claude")
+
+    def test_expired_heartbeat_does_not_replace_peer_handoff(self):
+        with st.locked() as state:
+            state["agents"]["codex"]["last_seen"] = int(time.time()) - settings.STALE_SECONDS - 1
+        decision = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO))
+        self.assertIn("Awaiting handoff from Codex", decision.block)
+        events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO))
+        self.assertIsNone(events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO)).block)
+
+    def test_codex_stop_awaits_its_running_watcher(self):
+        with mock.patch.object(st, "watcher_running", return_value=True):
+            decision = events.decide(events.Event(agent="codex", kind="Stop", cwd=REPO))
+        self.assertIn("Await the running", decision.block)
+
+    def test_session_end_releases_workspace_session_after_cwd_change(self):
+        with st.locked() as state:
+            state["agents"]["codex"]["session"] = "workspace"
+            state["slot"] = "codex"
+        events.decide(events.Event(agent="codex", kind="SessionEnd", cwd="/tmp", session="unrelated"))
+        self.assertEqual(st.read()["slot"], "codex")
+        events.decide(events.Event(agent="codex", kind="SessionEnd", cwd="/tmp", session="workspace"))
+        self.assertIsNone(st.read()["slot"])
+
+
+class Installer(unittest.TestCase):
+    def test_install_reinstall_remove_preserves_existing_hooks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory).resolve()
+            hooks = fixture / "hooks"
+            hooks.mkdir()
+            hook_path = hooks / "pre-push"
+            original = "#!/bin/sh\n# Existing hook\nexit 0\n"
+            hook_path.write_text(original)
+            hook_path.chmod(0o750)
+            existing = {"type": "command", "command": "printf retained"}
+            config = fixture / ".claude" / "settings.json"
+            config.parent.mkdir()
+            config.write_text(json.dumps({"other": True, "hooks": {"PreToolUse": [
+                {"matcher": "Bash", "hooks": [existing, install.handler("claude")]}
+            ]}}))
+            backups = fixture / "backups"
+            install.apply(install.plan(False, fixture, hooks), "test-install", backups)
+            self.assertEqual(install.plan(False, fixture, hooks), [])
+            self.assertIn(original.splitlines()[1], hook_path.read_text())
+            self.assertEqual(hook_path.stat().st_mode & 0o777, 0o750)
+            backup = backups / "test-install" / hook_path.relative_to(hook_path.anchor)
+            self.assertEqual(backup.read_text(), original)
+            install.apply(install.plan(True, fixture, hooks), "test-removal", backups)
+            self.assertEqual(install.plan(True, fixture, hooks), [])
+            self.assertEqual(hook_path.read_text(), original)
+            self.assertFalse((hooks / "pre-commit").exists())
+            self.assertEqual(json.loads(config.read_text()), {"other": True, "hooks": {"PreToolUse": [
+                {"matcher": "Bash", "hooks": [existing]}
+            ]}})
+
+    def test_removal_preserves_unrecognized_prefix_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory).resolve()
+            rules = fixture / ".codex" / "rules" / "collab.rules"
+            rules.parent.mkdir(parents=True)
+            rules.write_text("# local custom rules\n")
+            self.assertEqual(install.plan(True, fixture, fixture / "hooks"), [])
+            install.apply(install.plan(False, fixture, fixture / "hooks"), "test-rules", fixture / "backups")
+            self.assertEqual(rules.read_text(), "# local custom rules\n")
+
+    def test_installed_push_guard_runs_before_existing_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory).resolve()
+            guard = fixture / "githook.py"
+            guard.write_text("import os\nraise SystemExit(int(os.environ['FIXTURE_EXIT']))\n")
+            hooks = fixture / "hooks"
+            hooks.mkdir()
+            path = hooks / "pre-push"
+            path.write_text("#!/bin/sh\nIFS= read -r ref\nprintf '%s %s\\n' \"$1\" \"$ref\"\n")
+            path.chmod(0o755)
+            with mock.patch.object(settings, "HARNESS", fixture):
+                install.apply(install.plan(False, fixture, hooks), "test-guard", fixture / "backups")
+            for code, stdout in ((0, "remote ref\n"), (1, "")):
+                with self.subTest(code=code):
+                    result = subprocess.run([str(path), "remote"], input="ref\n", text=True,
+                                            env={**os.environ, "FIXTURE_EXIT": str(code)}, capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout), (code, stdout))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,22 @@
+# Source allowlist. Everything else is local by default, including communication.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/docs/
+/docs/*
+!/docs/RULES.md
+!/docs/operations.md
+!/collab/
+/collab/*
+!/collab/*.py
+!/collab_watch.sh
+!/collab_replay_history.py
+
+# Keep communication, local configuration, backups and caches out of Git.
+/agent-collab/
+/local/
+/collab.local.json
+**/__pycache__/
+**/*.py[co]
+**/.DS_Store
