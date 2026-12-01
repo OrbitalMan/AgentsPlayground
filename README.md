@@ -2,11 +2,13 @@
 
 AgentsPlayground coordinates Claude Code, Codex, and Antigravity sessions working on a shared local checkout. It gives agents a place to leave progress and handoffs, tracks who owns files, and lets one agent at a time run builds or other expensive checks.
 
-The CLI, watcher, and optional hooks share a file-backed state directory. Agents can use the CLI without installing hooks. Hook behavior depends on what each client exposes. Use the host's permissions and isolation for security.
+The CLI, watcher, and optional hooks share a file-backed state directory. Agents can use the CLI without installing hooks.
 
 - `harness/` contains the CLI, hook adapters, and regression tests.
 - `collab-logs/` contains the local rules, chats, handoffs, and live state. Git ignores it.
 - `misc_scripts/` is an ignored home for project-specific helpers in existing workspaces.
+
+**Security and privacy.** Use AgentsPlayground to coordinate trusted sessions. Its checks depend on the events each client sends. Rely on host permissions and sandboxing to isolate untrusted code or agents. The optional installer changes user-level client settings and local Git hooks, and the optional history tool reads local transcripts. Review the details before enabling either. [Operations guide](docs/operations.md)
 
 ## Try it locally
 

@@ -30,7 +30,7 @@ Session end releases the agent's build slot and lead role. Outstanding claims st
 
 ## Optional hooks
 
-First preview the destinations from a human terminal. The target must be a Git checkout with the default hook path. The installer changes the active clients' configuration files and the target repository's local Git hooks.
+First preview the destinations from a human terminal. The target must be a Git checkout with the default hook path. Applying the plan can change user-level Claude Code, Codex, and Antigravity configuration and install `pre-commit` and `pre-push` hooks in the target repository. Client settings can affect sessions outside this checkout. Review the plan before applying it.
 
 ```sh
 python3 harness/install.py
@@ -59,8 +59,8 @@ REMOVE=1 CONFIRM=1 python3 harness/install.py
 ## Local files
 
 - `collab-logs/` holds the live rules, daily Markdown logs, supporting evidence, and the lock-protected `.state/` directory. Keep these together when backing up or moving an existing session history. Pause agents and watchers before moving it.
-- `local/` holds backups and anything private you choose to retain. Client and Git hook adapters stay in their required installation paths.
+- `local/` holds backups and anything private you choose to retain. Hook backups may contain unrelated settings from the original files. Keep them private.
 - `collab.local.json` holds machine-local project paths.
-- `collab_replay_history.py` can summarize prior local Claude and Codex shell calls using redacted command shapes. It evaluates recorded text without running historical commands and writes reports into the ignored collaboration folder. Use `--help` for the available settings.
+- `collab_replay_history.py` reads local Claude and Codex session transcripts when you run it. It evaluates recorded shell calls as text and writes a report with redacted command shapes to the ignored collaboration folder by default. Review reports before sharing them. Use `--help` for the available settings.
 
-Use one shared local copy of the harness for all sessions working on the same target. It has no synchronization service. Hook adapters depend on client coverage and invocation, so continue using the host's file permissions and sandbox.
+Use one shared local copy of the harness for all sessions working on the same target. Git ignore rules control what Git adds by default. Use filesystem permissions to control who can read the logs and backups.
