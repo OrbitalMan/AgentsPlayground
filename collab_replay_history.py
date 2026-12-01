@@ -19,7 +19,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 PLAYGROUND = Path(__file__).resolve().parent
-HARNESS = PLAYGROUND / "collab"
+HARNESS = PLAYGROUND / "harness"
 SENSITIVE = re.compile(r"token|password|secret|Authorization|api[_-]?key", re.I)
 SAFE_WORDS = frozenset("""
     bash sh zsh python python3 git gh cargo rg sed awk cat ls head tail find xargs jq
@@ -222,7 +222,7 @@ def main():
         raise SystemExit("REPLAY_LABEL must use lowercase letters, digits, or hyphens.")
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HARNESS))
-    report_dir = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "agent-collab")
+    report_dir = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
     with tempfile.TemporaryDirectory(prefix="collab-history-") as folder:
         os.environ["COLLAB_DIR"] = folder
         import events

@@ -90,7 +90,7 @@ def main():
         if stamp["head"] != head or stale:
             what = "HEAD moved since the last validation" if stamp["head"] != head else \
                 "not validated as staged: " + ", ".join(stale[:8])
-            instructions = ("Run AgentsPlayground/validate.sh" if settings.HL2_WORKSPACE
+            instructions = ("Run AgentsPlayground/misc_scripts/validate.sh" if settings.HL2_WORKSPACE
                             else "Run your validation checks between stamp.py begin and finish")
             print(f"Collab rules (4.1): commit only validated code; {what}. "
                   f"{instructions} after your last code change, then commit.", file=sys.stderr)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Installs agent hooks and Git hooks for the configured repository.
 
-  python3 collab/install.py              lists what would change
-  CONFIRM=1 python3 collab/install.py    writes it, keeping backups under local/hook-backups/
+  python3 harness/install.py              lists what would change
+  CONFIRM=1 python3 harness/install.py    writes it, keeping backups under local/hook-backups/
   REMOVE=1 [CONFIRM=1] ...                                takes the collab entries out again
 
 Only collab hooks and the collab usage status line are managed.
@@ -25,7 +25,7 @@ import settings  # noqa: E402
 
 HOOK = settings.HARNESS / "hook.py"
 HOME = Path.home()
-MARK = "collab/hook.py"
+LEGACY_HARNESS = settings.PLAYGROUND / "collab"
 LEGACY_PREFIX_RULES = (
     '# Collab rules: agents never push (Stan, 2026-11-29). Prefix rules only; the hooks do the rest.\n'
     'prefix_rule(pattern=["git", "push"], decision="forbidden",\n'
@@ -34,7 +34,7 @@ LEGACY_PREFIX_RULES = (
 )
 SHELL_HEADER = "#!/usr/bin/env bash\n"
 HOOK_BLOCK = re.compile(
-    r"^# collab-begin(?: \((?:created|AgentsPlayground/collab/install\.py)\))?\n"
+    r"^# collab-begin(?: \((?:created|AgentsPlayground/(?:collab|harness)/install\.py)\))?\n"
     r".*?^# collab-end\n", re.M | re.S)
 LEGACY_PUSH = (
     SHELL_HEADER
@@ -101,7 +101,7 @@ def ours(entry):
     except ValueError:
         return False
     return (len(args) == 3 and args[0] in {f"AGENT={agent}" for agent in settings.AGENTS}
-            and args[1] == "python3" and args[2].endswith("/" + MARK))
+            and args[1] == "python3" and Path(args[2]) in (HOOK, LEGACY_HARNESS / "hook.py"))
 
 
 def merge_event_lists(existing, wanted, remove):
@@ -140,10 +140,11 @@ def read_json(path):
 def usage_statusline(data, remove):
     entry = data.get("statusLine")
     wanted = {"type": "command", "command": f"python3 {shlex.quote(str(settings.HARNESS / 'usage.py'))}"}
+    legacy = {"type": "command", "command": f"python3 {shlex.quote(str(LEGACY_HARNESS / 'usage.py'))}"}
     if remove:
-        if entry == wanted:
+        if entry in (wanted, legacy):
             data.pop("statusLine")
-    elif "statusLine" not in data:
+    elif "statusLine" not in data or entry == legacy:
         data["statusLine"] = wanted
 
 

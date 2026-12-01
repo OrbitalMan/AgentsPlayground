@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Tests for the collab harness: every rule and the bypass forms, against a temporary collab folder.
 
-  python3 AgentsPlayground/collab/test_collab.py
+  python3 AgentsPlayground/harness/test_collab.py
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -260,7 +261,7 @@ class Slot(unittest.TestCase):
     def test_scripts_that_build_are_gated(self):
         with st.locked() as state:
             state["slot"] = "claude"
-        for command in ["bash ../AgentsPlayground/validate.sh", "./launch-bevy.sh",
+        for command in ["bash ../AgentsPlayground/misc_scripts/validate.sh", "./launch-bevy.sh",
                         "python3 scripts/checks/replays.py", "NO_BUILD=1 bash scripts/checks/validate.sh",
                         "sh -c 'cargo fmt'"]:
             self.assertIn("build slot", pre("codex", command) or "", command)
@@ -472,13 +473,18 @@ class Installer(unittest.TestCase):
             hook_path.write_text(original)
             hook_path.chmod(0o750)
             existing = {"type": "command", "command": "printf retained"}
+            legacy_hook = {**install.handler("claude"), "command": "AGENT=claude python3 " +
+                           shlex.quote(str(install.LEGACY_HARNESS / "hook.py"))}
+            legacy_status = {"type": "command", "command": "python3 " +
+                             shlex.quote(str(install.LEGACY_HARNESS / "usage.py"))}
             config = fixture / ".claude" / "settings.json"
             config.parent.mkdir()
-            config.write_text(json.dumps({"other": True, "hooks": {"PreToolUse": [
-                {"matcher": "Bash", "hooks": [existing, install.handler("claude")]}
+            config.write_text(json.dumps({"other": True, "statusLine": legacy_status, "hooks": {"PreToolUse": [
+                {"matcher": "Bash", "hooks": [existing, legacy_hook]}
             ]}}))
             backups = fixture / "backups"
             install.apply(install.plan(False, fixture, hooks), "test-install", backups)
+            self.assertNotIn(str(install.LEGACY_HARNESS) + "/", config.read_text())
             self.assertEqual(install.plan(False, fixture, hooks), [])
             self.assertIn(original.splitlines()[1], hook_path.read_text())
             self.assertEqual(hook_path.stat().st_mode & 0o777, 0o750)

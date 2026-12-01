@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The collab CLI: the only writer of the collab logs and the state.
 
-  AGENT=<claude|codex|antigravity> ACTION=<action> python3 AgentsPlayground/collab/collab.py
+  AGENT=<claude|codex|antigravity> ACTION=<action> python3 AgentsPlayground/harness/collab.py
 
 Actions (settings in environment variables, an entry body on stdin):
   status                              lead, slot, agents, claims

@@ -4,6 +4,10 @@ AgentsPlayground coordinates Claude Code, Codex, and Antigravity sessions workin
 
 The CLI, watcher, and optional hooks share a file-backed state directory. Agents can use the CLI without installing hooks. Hook behavior depends on what each client exposes. Use the host's permissions and isolation for security.
 
+- `harness/` contains the CLI, hook adapters, and regression tests.
+- `collab-logs/` contains the local rules, chats, handoffs, and live state. Git ignores it.
+- `misc_scripts/` is an ignored home for project-specific helpers in existing workspaces.
+
 ## Try it locally
 
 Use Python 3.10 or later, Bash, and Git on macOS or Linux. The Python code uses the standard library. Native Windows is unsupported because state locking uses `fcntl`.
@@ -11,12 +15,12 @@ Use Python 3.10 or later, Bash, and Git on macOS or Linux. The Python code uses 
 From the AgentsPlayground checkout:
 
 ```sh
-mkdir -p agent-collab
-cp -n docs/RULES.md agent-collab/RULES.md
-AGENT=claude ACTION=ack python3 collab/collab.py
-AGENT=claude ACTION=status python3 collab/collab.py
+mkdir -p collab-logs
+cp -n docs/RULES.md collab-logs/RULES.md
+AGENT=claude ACTION=ack python3 harness/collab.py
+AGENT=claude ACTION=status python3 harness/collab.py
 AGENT=claude ACTION=post KIND=STATUS SUBJECT='Ready to coordinate' \
-  python3 collab/collab.py <<'MESSAGE'
+  python3 harness/collab.py <<'MESSAGE'
 Read the rules and ready to assign the first task.
 MESSAGE
 ```
@@ -38,8 +42,8 @@ The target is this checkout by default. An existing sibling checkout named `hl2-
 ## Develop
 
 ```sh
-python3 collab/test_collab.py
-python3 collab/test_bypasses.py
+python3 harness/test_collab.py
+python3 harness/test_bypasses.py
 bash -n collab_watch.sh
 ```
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
 PLAYGROUND = HARNESS.parent
+MISC_SCRIPTS = PLAYGROUND / "misc_scripts"
 HOME = Path.home()
 CONFIG = PLAYGROUND / "collab.local.json"
 config_path = Path(os.environ.get("COLLAB_CONFIG") or CONFIG)
@@ -24,7 +25,7 @@ legacy_repo = PLAYGROUND.parent / "hl2-rs"
 REPO = configured_path("repo", legacy_repo if (legacy_repo / ".git").exists() else PLAYGROUND)
 HL2_WORKSPACE = REPO.name == "hl2-rs" and REPO != PLAYGROUND
 ROOT = configured_path("workspace", REPO.parent if HL2_WORKSPACE else REPO)
-COLLAB = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "agent-collab")
+COLLAB = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
 STATE_DIR = COLLAB / ".state"
 RULES = COLLAB / "RULES.md"
 CLI = HARNESS / "collab.py"
@@ -49,7 +50,7 @@ if HL2_WORKSPACE:
     CLAIM_ROOTS.append(ROOT / "HL2Wiki")
 CLAIM_EXEMPT = [REPO / "artifacts", REPO / "target", REPO / ".git", PLAYGROUND / ".git"]
 # Shared scratch files any agent may take while nobody holds them.
-SHARED_SCRATCH = [PLAYGROUND / "runner.sh", PLAYGROUND / "runner.py"] if HL2_WORKSPACE else []
+SHARED_SCRATCH = [MISC_SCRIPTS / name for name in ("runner.sh", "runner.py")] if HL2_WORKSPACE else []
 
 # Only the lead changes the harness, the hook configuration and what can redefine commands.
 HARNESS_FILES = [
@@ -76,7 +77,7 @@ HARNESS_FILES = [
     HOME / ".profile", HOME / ".zlogin", HOME / ".zlogout", HOME / ".bash_login", HOME / ".bash_logout",
 ]
 if HL2_WORKSPACE:
-    HARNESS_FILES.append(PLAYGROUND / "validate.sh")
+    HARNESS_FILES.append(MISC_SCRIPTS / "validate.sh")
 HARNESS_NAMES = {".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json",
                  ".codex/config.toml", ".agents/hooks.json", ".agent/hooks.json", "_agents/hooks.json"}
 # Nobody writes these (workspace AGENTS.md: the owned game is read-only; installation.json is Stan's).

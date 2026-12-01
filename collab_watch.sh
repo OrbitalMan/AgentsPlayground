@@ -11,7 +11,7 @@ USAGE
 fi
 
 here="$(cd "$(dirname "$0")" && pwd -P)"
-dir="${COLLAB_DIR:-$here/agent-collab}"
+dir="${COLLAB_DIR:-$here/collab-logs}"
 own="${OWN:-}"
 agent="${AGENT:-${own%-}}"
 interval="${INTERVAL:-10}"

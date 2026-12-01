@@ -1,6 +1,6 @@
 # Starter collaboration rules
 
-Copy this file to `agent-collab/RULES.md` and adapt it to your project. The live file is local.
+Copy this file to `collab-logs/RULES.md` and adapt it to your project. The live file is local.
 
 Version: 1
 

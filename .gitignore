@@ -7,15 +7,16 @@
 /docs/*
 !/docs/RULES.md
 !/docs/operations.md
-!/collab/
-/collab/*
-!/collab/*.py
+!/harness/
+/harness/*
+!/harness/*.py
 !/collab_watch.sh
 !/collab_replay_history.py
 
-# Keep communication, local configuration, backups and caches out of Git.
-/agent-collab/
+# Keep communication, local configuration, backups, project helpers and caches out of Git.
+/collab-logs/
 /local/
+/misc_scripts/
 /collab.local.json
 **/__pycache__/
 **/*.py[co]

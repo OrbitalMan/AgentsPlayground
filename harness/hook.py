@@ -19,7 +19,7 @@ import settings  # noqa: E402
 
 # What a broken checker still refuses. Harness paths are left out so the lead can fix the checker.
 GATED = re.compile(r"\bgit\b|\bgh\b|--no-verify|hookspath|\bcargo\b|build-bevy|launch-bevy|replays|"
-                   r"\bkill(all)?\b|\bpkill\b|agent-collab|python[\d.]*\s+-|OWNER=|COLLAB_|CLAUDECODE|CODEX_", re.I)
+                   r"\bkill(all)?\b|\bpkill\b|collab-logs|agent-collab|python[\d.]*\s+-|OWNER=|COLLAB_|CLAUDECODE|CODEX_", re.I)
 
 
 def normalize(agent, data):

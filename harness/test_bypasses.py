@@ -2,7 +2,7 @@
 """Regression table for the bypasses the adversarial review confirmed (2026-11-29), plus the
 false positives it found. Each DENY row must be refused, each ALLOW row must pass.
 
-  python3 AgentsPlayground/collab/test_bypasses.py
+  python3 AgentsPlayground/harness/test_bypasses.py
 """
 import os
 import sys
@@ -146,7 +146,7 @@ DENY = [
     ("claude", "env -u CLAUDECODE -u COLLAB_AGENT git commit -m x", None),
     ("claude", "CLAUDECODE= COLLAB_AGENT= git commit -m x", None),
     ("claude", "unset CLAUDECODE; git commit -m x", None),
-    ("codex", "echo x > AgentsPlayground/collab/policy.py; echo $'\\''", f"{settings.ROOT}"),
+    ("codex", "echo x > AgentsPlayground/harness/policy.py; echo $'\\''", f"{settings.ROOT}"),
     # Round 2 (fail-closed and git command channels).
     ("claude", "{git,push}", None),
     ("claude", "git {push,} origin main", None),

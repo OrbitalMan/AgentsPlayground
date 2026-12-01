@@ -120,7 +120,7 @@ def check_collab_write(state, agent, path):
 # Shell ----------------------------------------------------------------------------------------
 
 SENSITIVE = re.compile(r"\bgit\b|\bgh\b|cargo|rustc|kill|hl2|bevy|python|perl|ruby|node|osascript|"
-                       r"agent-collab|AgentsPlayground|\.claude|\.codex|\.gemini|Half-Life|OWNER|COLLAB|"
+                       r"collab-logs|agent-collab|AgentsPlayground|\.claude|\.codex|\.gemini|Half-Life|OWNER|COLLAB|"
                        r"launch|replays|validate|>|\btee\b|\bsed\b|\bcp\b|\bmv\b|\brm\b|\bln\b", re.I)
 
 
@@ -241,9 +241,9 @@ def judge_python(ctx, seg):
     script = shell.script_arg(seg.argv)
     module = shell.python_module(seg.argv)
     if inline or script in ("-", "/dev/stdin") or (script or "").startswith("/dev/fd/"):
-        return ["no inline Python (workspace AGENTS.md): write a script in AgentsPlayground/ and run it"]
+        return ["no inline Python (workspace AGENTS.md): write a script in AgentsPlayground/misc_scripts/ and run it"]
     if not script and not module and seg.stdin_kind in ("pipe", "herestring", "heredoc"):
-        return ["no inline Python (workspace AGENTS.md): write a script in AgentsPlayground/ and run it"]
+        return ["no inline Python (workspace AGENTS.md): write a script in AgentsPlayground/misc_scripts/ and run it"]
     return []
 
 
@@ -261,7 +261,7 @@ def judge_inline_program(seg):
     risky = re.compile(r"\bsystem\b|\bexec\b|\bopen\b|\bunlink\b|\brename\b|`|\|\s*\"|>\s*\"|>>|"
                        r"child_process|writeFile|File\.write|IO\.write|print\s*>|printf[^;]*>")
     if any(risky.search(p) for p in programs):
-        return [f"inline {seg.prog} that writes files or runs commands: put it in a script in AgentsPlayground/"]
+        return [f"inline {seg.prog} that writes files or runs commands: put it in a script in AgentsPlayground/misc_scripts/"]
     return []
 
 
@@ -311,7 +311,7 @@ def judge_harness_script(ctx, seg, script):
             return [f"run your own watcher: OWN={ctx.agent}- AGENT={ctx.agent} bash {settings.WATCHER}"]
         return []
     if canon(script) == canon(settings.HARNESS / "stamp.py"):
-        return ["validation stamps come only from AgentsPlayground/validate.sh"]
+        return ["validation stamps come only from AgentsPlayground/misc_scripts/validate.sh"]
     if under(script, settings.HARNESS) and not os.path.basename(script).startswith("test_"):
         if ctx.state["lead"] != ctx.agent:
             return [f"only the lead runs the collab harness scripts directly; use the CLI ({CLI})"]
@@ -1070,7 +1070,7 @@ def script_gated(path, depth=0, seen=None):
         names = set(re.findall(r"[\w./-]+\.(?:sh|py)\b", text))
         names |= {m + ".py" for m in re.findall(r"(?:^|\s)(?:from|import)\s+([A-Za-z_]\w*)", text)}
         for name in names:
-            for root in (base, str(settings.PLAYGROUND), str(settings.REPO)):
+            for root in (base, str(settings.MISC_SCRIPTS), str(settings.PLAYGROUND), str(settings.REPO)):
                 candidate = os.path.realpath(os.path.join(root, name))
                 if candidate not in seen and os.path.isfile(candidate):
                     if script_gated(candidate, depth + 1, seen):

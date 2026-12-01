@@ -11,8 +11,9 @@ def workspace():
     root = Path(fixture.name).resolve()
     playground = root / "AgentsPlayground"
     playground.mkdir()
-    playground.joinpath("collab").symlink_to(Path(__file__).resolve().parent, target_is_directory=True)
-    playground.joinpath("validate.sh").write_text("bash scripts/checks/validate.sh\n")
+    playground.joinpath("harness").symlink_to(Path(__file__).resolve().parent, target_is_directory=True)
+    playground.joinpath("misc_scripts").mkdir()
+    playground.joinpath("misc_scripts", "validate.sh").write_text("bash scripts/checks/validate.sh\n")
     repo = root / "hl2-rs"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     scripts = repo / "scripts" / "checks"
@@ -24,7 +25,7 @@ def workspace():
     repo.joinpath(".git", "hooks", "pre-commit").write_text("#!/bin/sh\n")
     config = root / "config.json"
     config.write_text(json.dumps({"repo": "hl2-rs", "workspace": "."}))
-    logs = root / "agent-collab"
+    logs = root / "collab-logs"
     logs.mkdir()
     os.environ["COLLAB_CONFIG"] = str(config)
     os.environ["COLLAB_DIR"] = str(logs)
