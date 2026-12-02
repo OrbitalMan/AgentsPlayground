@@ -1,0 +1,115 @@
+"""Exercise the launcher and native Collab identity without a model server."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_fixture import workspace
+
+FIXTURE, BOARD_PATH = workspace()
+
+import opencode_lead
+import settings
+import state
+
+
+class OpenCodeLead(unittest.TestCase):
+    def setUp(self):
+        self.board = settings.BOARDS["hl2-rs"]
+        self.board.rules.write_text("Version: 1\n")
+        with state.locked() as info:
+            info.clear()
+            info.update(state.empty())
+
+    def cli(self, agent, action, **env):
+        return subprocess.run([sys.executable, str(settings.CLI)], capture_output=True,
+                              cwd=self.board.repo, text=True, stdin=subprocess.DEVNULL,
+                              env={**os.environ, "AGENT": agent, "ACTION": action, **env}, timeout=5)
+
+    def launch(self, run, check=None):
+        argv = ["opencode_lead.py", "--board", "hl2-rs", "--workflow", "eval",
+                "--agent", "opencode-test", "--prompt", "Check the lead"]
+        with (patch.object(sys, "argv", argv), patch.object(opencode_lead.shutil, "which", return_value="fake-opencode"),
+              patch.object(opencode_lead, "check_model", side_effect=check),
+              patch.object(opencode_lead, "run_opencode", side_effect=run) as child,
+              contextlib.redirect_stderr(io.StringIO()) as diagnostics):
+            result = opencode_lead.main()
+            return result, diagnostics.getvalue(), child.call_count
+
+    def test_lead_can_use_collab_and_signs_off(self):
+        def run(executable, args, cwd, env):
+            self.assertEqual(cwd, self.board.repo)
+            self.assertIn("lead opencode-test", self.cli("opencode-test", "status").stdout)
+            config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            self.assertEqual(config["enabled_providers"], ["collab-local"])
+            self.assertEqual(config["provider"]["collab-local"]["options"]["baseURL"],
+                             "http://127.0.0.1:11434/v1")
+            self.assertNotIn("OWNER", env)
+            identity = {"COLLAB_OPENCODE_SESSION": env["COLLAB_OPENCODE_SESSION"]}
+            shell_tool = subprocess.run(
+                [config["shell"], "-c", f"ACTION=status {sys.executable} '{settings.CLI}'"],
+                cwd=cwd, env={"PATH": os.defpath, "OWNER": "1"}, capture_output=True, text=True, timeout=5)
+            self.assertEqual(shell_tool.returncode, 0, shell_tool.stderr)
+            self.assertIn("lead opencode-test", shell_tool.stdout)
+            self.assertEqual(self.cli("opencode-test", "ack", **identity).returncode, 0)
+            self.assertIn("native session", self.cli("codex", "start", **identity, OWNER="1").stderr)
+            self.assertIn("bound participant", self.cli("opencode-other", "ack", **identity).stderr)
+            return 0
+
+        result, messages, calls = self.launch(run)
+        self.assertEqual((result, calls), (0, 1), messages)
+        self.assertIn("OpenCode-test (lead): CLAIM", messages)
+        self.assertIn("OpenCode-test (lead): HANDOFF", messages)
+        info = state.read()
+        self.assertIsNone(info["lead"])
+        self.assertEqual(info["agents"]["opencode-test"]["status"], "ended")
+        self.assertEqual(info["acks"]["opencode-test"], 1)
+        logs = list((Path(BOARD_PATH) / "workflows" / "eval").glob("opencode-test-*.md"))
+        self.assertEqual(len(logs), 1)
+        self.assertIsNotNone(state.LOG_NAME.fullmatch(logs[0].name))
+
+    def test_active_lead_is_preserved(self):
+        self.assertEqual(self.cli("claude", "lead", OP="take").returncode, 0)
+        result, messages, calls = self.launch(None)
+        self.assertEqual((result, calls), (1, 0), messages)
+        self.assertEqual(state.read()["lead"], "claude")
+
+    def test_preflight_failure_leaves_board_alone(self):
+        result, messages, calls = self.launch(None, check=ValueError("model missing"))
+        self.assertEqual((result, calls), (1, 0))
+        self.assertIn("model missing", messages)
+        self.assertEqual(state.read()["lead"], "claude")
+
+    def test_timeout_releases_the_role(self):
+        def time_out(*args):
+            raise subprocess.TimeoutExpired("opencode", 1)
+
+        result, messages, calls = self.launch(time_out)
+        self.assertEqual((result, calls), (1, 1))
+        self.assertIn("HANDOFF", messages)
+        self.assertIsNone(state.read()["lead"])
+
+    def test_unsuccessful_headless_events_override_cli_exit_zero(self):
+        text = {"type": "text", "part": {"text": "some output"}}
+        stop = {"type": "step_finish", "part": {"reason": "stop"}}
+        for detail, events in {
+            "tool error": [{"type": "tool_use", "part": {"state": {"metadata": {"exit": 2}}}}, text, stop],
+            "finish the turn": [text, {"type": "step_finish", "part": {"reason": "length"}}],
+        }.items():
+            with self.subTest(detail=detail):
+                result = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)))
+                args = SimpleNamespace(prompt="check status", timeout=5)
+                with (patch.object(opencode_lead.subprocess, "run", return_value=result),
+                      contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, detail)):
+                    opencode_lead.run_opencode("opencode", args, self.board.repo, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

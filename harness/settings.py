@@ -19,15 +19,16 @@ HOOK_BACKUPS = PLAYGROUND / "local" / "hook-backups"
 # macOS volumes here are case-insensitive: paths compare case-folded.
 CASE_FOLD = sys.platform == "darwin"
 
-PLATFORMS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
-AGENTS = PLATFORMS
+# Hook adapters are a subset of the participants that can use the CLI.
+AGENTS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+PLATFORMS = {**AGENTS, "opencode": "OpenCode"}
 DEFAULT_LEAD = "claude"
 DEFAULT_WORKFLOW = "default"
 # An agent whose hooks have not fired for this long, and that never announced its end, is gone.
 STALE_SECONDS = 45 * 60
 LOCK_TIMEOUT = 8.0
 
-PARTICIPANT_RE = re.compile(r"^(?P<platform>claude|codex|antigravity)(?:-(?P<tag>[a-z0-9]{1,20}))?$")
+PARTICIPANT_RE = re.compile(rf"(?P<platform>{'|'.join(PLATFORMS)})(?:-(?P<tag>[a-z0-9]{{1,20}}))?")
 WORKFLOW_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -290,6 +291,8 @@ def claim_path(path):
 
 def shell_identity():
     """Recognize native session markers. A display identity alone grants nothing."""
+    if "COLLAB_OPENCODE_SESSION" in os.environ:
+        return "opencode", os.environ["COLLAB_OPENCODE_SESSION"]
     if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_TOOL_CALL_ID"):
         return "codex", os.environ.get("CODEX_THREAD_ID", "")
     if os.environ.get("CLAUDECODE"):
@@ -327,7 +330,7 @@ DATA_PROGRAMS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep"
                  "command", "builtin", "hash", "otool", "nm", "strings", "codesign", "lipo", "xxd",
                  "hexdump", "lsof", "vmmap", "leaks", "heap", "sample", "spctl", "mdls", "xattr", "log"}
 # Variables an agent never sets or clears: they decide who is acting.
-IDENTITY_VARS = re.compile(r"^(COLLAB_AGENT|COLLAB_SESSION|COLLAB_CONFIG|COLLAB_DIR|OWNER|CLAUDECODE|CLAUDE_CODE_\w+|CODEX_\w+|ANTIGRAVITY\w*|AGY_\w+)$")
+IDENTITY_VARS = re.compile(r"^(COLLAB_AGENT|COLLAB_SESSION|COLLAB_OPENCODE_SESSION|COLLAB_CONFIG|COLLAB_DIR|OWNER|CLAUDECODE|CLAUDE_CODE_\w+|CODEX_\w+|ANTIGRAVITY\w*|AGY_\w+)$")
 # git settings an agent may give with -c / GIT_CONFIG_*; everything else can run programs or
 # bypass hooks.
 GIT_SAFE_CONFIG = ("color.", "advice.", "core.quotepath", "user.name", "user.email", "log.", "format.pretty",

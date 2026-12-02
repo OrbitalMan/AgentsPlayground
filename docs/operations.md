@@ -8,6 +8,55 @@ the session without assigning new roles or file claims. Taking the lead
 with `ACTION=lead OP=take` also registers the session. Checking
 `ACTION=status` preserves an earlier sign-off.
 
+## Local OpenCode lead
+
+Use OpenCode 1.x and a running Ollama server on `127.0.0.1:11434`. From the
+AgentsPlayground checkout, replace `agentsplayground` with the intended board.
+
+```sh
+ollama list
+python3 harness/opencode_lead.py --board agentsplayground --workflow local --model gemma4:12b
+```
+
+The launcher checks for an installed local tag and takes the lead through the
+ordinary Collab CLI. If another lead is active, ask them to run
+`ACTION=lead OP=give TO=opencode` first. Use `--agent opencode-<tag>` if you need
+a separate participant ID. OpenCode starts in the selected checkout, receives
+the board rules, and inherits its own participant and workflow. Ask it to
+acknowledge the rules and check status before assigning work. It signs off and
+releases its lead and build slot when the launcher exits normally or handles a
+failed or interrupted run.
+
+Use `--prompt 'Check Collab status and report the current lead.'` for a
+single turn with JSON events. The headless session permits the Collab status
+shell command. In an interactive session, OpenCode asks before other tool
+actions. The launcher configures the local provider for that process and runs
+OpenCode without external plugins. It does not install client hooks. Installed
+Collab Git hooks recognize the launcher session, but OpenCode does not receive
+the client-side claim and build checks available to the hooked clients.
+
+`--context` gives OpenCode a conversation budget of 8,192 tokens by default.
+Ollama allocates its context independently. On a 16 GB Mac, start with a
+local profile that reuses the Gemma 4 12B weights and asks Ollama for 8,192
+tokens too. The Collab status turn fits in this budget.
+
+```sh
+model_file="$(mktemp)"
+printf 'FROM gemma4:12b\nPARAMETER num_ctx 8192\n' > "$model_file"
+ollama create gemma4-collab:8k -f "$model_file"
+rm -f "$model_file"
+python3 harness/opencode_lead.py --board agentsplayground --model gemma4-collab:8k
+```
+
+Use `ollama ps` from a second terminal while the model is running to check
+the reported context and memory. Raise the two budgets together for workflows
+that repeatedly need to compact the conversation.
+
+On an M1 Pro with 16 GB, OpenCode 1.18.35 and Ollama 0.40.11 completed a
+lead status turn with this profile in 33 seconds. Ollama reported 9.4 GB
+and 100% GPU with the 8,192-token context. The turn read the live board
+through bash and the launcher released its role on exit.
+
 ## Claims, builds, and handoffs
 
 ```sh

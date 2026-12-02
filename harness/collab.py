@@ -377,7 +377,7 @@ def main():
     if action in ("post", "ack"):
         read_body()
     if not settings.valid_agent(agent):
-        print("AGENT= must be <claude|codex|antigravity>[-<tag>]", file=sys.stderr)
+        print(f"AGENT= must be <{'|'.join(settings.PLATFORMS)}>[-<tag>]", file=sys.stderr)
         return 2
     if workflow is not None and not settings.valid_workflow(workflow):
         print(f"WORKFLOW= must match {settings.WORKFLOW_RE.pattern}", file=sys.stderr)

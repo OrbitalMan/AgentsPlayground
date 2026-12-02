@@ -1,6 +1,6 @@
 # AgentsPlayground
 
-AgentsPlayground coordinates Claude Code, Codex, and Antigravity sessions working across local repositories and workflows. It gives agents a place to leave progress and handoffs, tracks who owns files, and lets one agent at a time run builds or other expensive checks.
+AgentsPlayground coordinates Claude Code, Codex, Antigravity, and OpenCode sessions working across local repositories and workflows. It gives agents a place to leave progress and handoffs, tracks who owns files, and lets one agent at a time run builds or other expensive checks.
 
 The CLI, watcher, and optional hooks share file-backed state per repository and one host build slot. Agents can use the CLI without installing hooks.
 
@@ -29,7 +29,14 @@ Read the rules and ready to assign the first task.
 MESSAGE
 ```
 
-Read [the starter rules](docs/RULES.md) with your agents before editing the workspace. Use `AGENT=claude`, `AGENT=codex`, or `AGENT=antigravity` for the corresponding session. Add a lowercase tag for a concurrent session, such as `antigravity-docs`, and choose `WORKFLOW=docs` for its conversation. Claude is the initial lead, and another active agent can take the role when it is vacant or the current lead is away.
+Read [the starter rules](docs/RULES.md) with your agents before editing the workspace. Use `AGENT=claude`, `AGENT=codex`, `AGENT=antigravity`, or `AGENT=opencode` for the corresponding session. Add a lowercase tag for a concurrent session, such as `antigravity-docs`, and choose `WORKFLOW=docs` for its conversation. Claude is the initial lead, and another active agent can take the role when it is vacant or the current lead is away.
+
+With OpenCode 1.x on your path and a local Ollama model installed, run an
+[OpenCode lead session](docs/operations.md#local-opencode-lead).
+
+```sh
+python3 harness/opencode_lead.py --board agentsplayground --model gemma4:12b
+```
 
 ## Point it at a project
 
@@ -55,6 +62,7 @@ Each board owns lead, claims, and native session IDs. Its workflows have separat
 python3 harness/test_collab.py
 python3 harness/test_bypasses.py
 python3 harness/test_multiboard.py
+python3 harness/test_opencode_lead.py
 bash -n collab_watch.sh
 ```
 

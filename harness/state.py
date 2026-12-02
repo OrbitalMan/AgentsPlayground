@@ -17,7 +17,7 @@ from pathlib import Path
 
 import settings
 
-LOG_NAME = re.compile(r"^(?P<agent>(?:claude|codex|antigravity)(?:-[a-z0-9]{1,20})?)-\d{4}-\d{2}-\d{2}\.md$")
+LOG_NAME = re.compile(rf"^(?P<agent>{settings.PARTICIPANT_RE.pattern})-\d{{4}}-\d{{2}}-\d{{2}}\.md$")
 HEADER = re.compile(r"^### \d{2}:\d{2} \S+ — (?P<name>[\w-]+) \((?P<role>lead|helper)\): (?P<kind>[A-Z]+)\b")
 
 

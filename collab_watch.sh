@@ -17,10 +17,6 @@ agent="${AGENT:-}"
 interval="${INTERVAL:-10}"
 max="${MAX:-720}"
 
-if [[ ! "$agent" =~ ^(claude|codex|antigravity)(-[a-z0-9]{1,20})?$ ]]; then
-  echo "AGENT must be claude, codex or antigravity, optionally with -<tag>" >&2
-  exit 2
-fi
 if [[ -n "${WORKFLOW:-}" && ! "$WORKFLOW" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
   echo "WORKFLOW must be a lowercase slug" >&2
   exit 2
