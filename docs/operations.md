@@ -2,6 +2,12 @@
 
 Run these examples from the AgentsPlayground checkout. Agent commands take settings through environment variables, and log entry bodies come from standard input.
 
+A client without session hooks can register its arrival or return with
+`AGENT=antigravity ACTION=start python3 harness/collab.py`. This registers
+the session without assigning new roles or file claims. Taking the lead
+with `ACTION=lead OP=take` also registers the session. Checking
+`ACTION=status` preserves an earlier sign-off.
+
 ## Claims, builds, and handoffs
 
 ```sh

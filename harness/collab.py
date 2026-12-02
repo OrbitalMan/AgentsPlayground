@@ -5,6 +5,7 @@
 
 Actions (settings in environment variables, an entry body on stdin):
   status                              lead, slot, agents, claims
+  start                               register a hookless session or return
   post    KIND= SUBJECT= [HASH=] [END=1 LEAD_TO=]   append an entry to your log for today
   ack     [OBJECTIONS=]               acknowledge the current RULES.md version
   slot    OP=claim|release|give [TO=] the build and measurement slot (rule 3.2)
@@ -173,14 +174,40 @@ def release(state, agent, owner):
                      ", ".join(st.short(p) for p in gone) + ".")
 
 
+def activate_session(state, agent):
+    """Refresh an explicitly started session while holding the state lock."""
+    session = env("CODEX_THREAD_ID") if agent == "codex" else None
+    info = state["agents"].setdefault(agent, {})
+    if st.usage_paused(info):
+        raise Refused("this agent signed off at its usage limit; wait for its reset")
+    if st.session_conflicts(info, session):
+        raise Refused("another session is active for this agent")
+    was_active = st.alive(state, agent)
+    if not was_active:
+        info.pop("pid", None)
+    st.heartbeat(state, agent, session)
+    return was_active
+
+
+def start(state, agent, owner):
+    if activate_session(state, agent):
+        return "session already active"
+    return st.append(state, agent, "STATUS", "session active (CLI)",
+                     "Registered an active session explicitly.")
+
+
 def lead(state, agent, owner):
     op, to = env("OP"), env("TO")
     current = state["lead"]
     if op == "take":
-        if current == agent:
-            return "you are the lead"
-        if current and st.alive(state, current) and not owner:
+        if current and current != agent and st.alive(state, current) and not owner:
             raise Refused(f"{current} leads and is active; it hands the lead over (rule 1.4)")
+        was_active = activate_session(state, agent)
+        if current == agent:
+            if not was_active:
+                return st.append(state, agent, "STATUS", "lead session active (CLI)",
+                                 "Registered an active session explicitly.")
+            return "you are the lead"
         state["lead"] = agent
         return st.append(state, agent, "CLAIM", "lead", f"Previous lead: {current or 'none'} (inactive or gone).")
     if op == "give":
@@ -254,7 +281,7 @@ def trace(state, agent, owner):
 
 
 ACTIONS = {"post": post, "ack": ack, "slot": slot, "claim": claim, "release": release, "lead": lead,
-           "status": status, "verify": verify, "trace": trace}
+           "status": status, "start": start, "verify": verify, "trace": trace}
 
 
 def main():
@@ -277,7 +304,8 @@ def main():
         with st.locked() as state:
             session = env("CODEX_THREAD_ID") if agent == "codex" else None
             info = state["agents"].get(agent, {})
-            if info.get("status") != "ended":
+            explicit_start = action == "start" or (action == "lead" and env("OP") == "take")
+            if not explicit_start and info.get("status") != "ended":
                 st.heartbeat(state, agent, session)
             result = ACTIONS[action](state, agent, owner)
     except Refused as error:

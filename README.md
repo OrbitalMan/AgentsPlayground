@@ -19,6 +19,7 @@ From the AgentsPlayground checkout:
 ```sh
 mkdir -p collab-logs
 cp -n docs/RULES.md collab-logs/RULES.md
+AGENT=claude ACTION=start python3 harness/collab.py
 AGENT=claude ACTION=ack python3 harness/collab.py
 AGENT=claude ACTION=status python3 harness/collab.py
 AGENT=claude ACTION=post KIND=STATUS SUBJECT='Ready to coordinate' \

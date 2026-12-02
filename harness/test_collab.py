@@ -56,6 +56,62 @@ def pre(agent="claude", command=None, paths=(), cwd=REPO):
     return events.decide(event).deny
 
 
+class CliLiveness(unittest.TestCase):
+    def setUp(self):
+        reset(lead=None, alive=())
+        with st.locked() as state:
+            st.end_session(state, "antigravity", "done", automatic=False)
+
+    def cli(self, agent, action, **options):
+        env = {**os.environ, "AGENT": agent, "ACTION": action, "OWNER": "0",
+               "CODEX_THREAD_ID": "", **options}
+        return subprocess.run([sys.executable, str(settings.CLI)], env=env,
+                              text=True, capture_output=True)
+
+    def test_start_reopens_session_without_changed_roles(self):
+        result = self.cli("antigravity", "start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = st.read()
+        self.assertTrue(st.alive(state, "antigravity"))
+        self.assertIsNone(state["lead"])
+        self.assertIsNone(state["slot"])
+
+    def test_lead_take_reopens_session_and_protects_active_lead(self):
+        result = self.cli("antigravity", "lead", OP="take")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("antigravity", "slot", OP="claim")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("codex", "lead", OP="take")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("antigravity leads and is active", result.stderr)
+        state = st.read()
+        self.assertTrue(st.alive(state, "antigravity"))
+        self.assertEqual(state["lead"], "antigravity")
+        self.assertEqual(state["slot"], "antigravity")
+
+    def test_cannot_reopen_before_usage_reset(self):
+        with st.locked() as state:
+            state["agents"]["antigravity"]["usage_handoff"] = {"resets_at": time.time() + 3600}
+        for action in ("start", "lead"):
+            with self.subTest(action=action):
+                result = self.cli("antigravity", action, OP="take")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("usage limit", result.stderr)
+        state = st.read()
+        self.assertEqual(state["agents"]["antigravity"]["status"], "ended")
+        self.assertIsNone(state["lead"])
+
+    def test_cannot_take_lead_with_conflicting_session(self):
+        with st.locked() as state:
+            st.heartbeat(state, "codex", "original")
+        result = self.cli("codex", "lead", OP="take", CODEX_THREAD_ID="other")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("another session", result.stderr)
+        state = st.read()
+        self.assertEqual(state["agents"]["codex"]["session"], "original")
+        self.assertIsNone(state["lead"])
+
+
 class Usage(unittest.TestCase):
     def setUp(self):
         reset()
