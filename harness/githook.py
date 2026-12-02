@@ -16,37 +16,17 @@ import settings  # noqa: E402
 import state as st  # noqa: E402
 
 
-def agent():
-    name = os.environ.get("COLLAB_AGENT", "")
-    if name in settings.AGENTS:
-        return name
-    if os.environ.get("CLAUDECODE"):
-        return "claude"
-    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_TOOL_CALL_ID"):
-        return "codex"
-    if any(key.startswith(("ANTIGRAVITY", "AGY_")) for key in os.environ):
-        return "antigravity"
-    return None
-
-
-def toplevel():
-    out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return os.path.realpath(out.stdout.strip()) if out.returncode == 0 else ""
-
-
-def pre_commit(who):
-    if toplevel() != os.path.realpath(settings.REPO):
-        return 0
-    check = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "stamp.py")],
-                           env={**os.environ, "ACTION": "check"})
-    if check.returncode:
-        return check.returncode
+def pre_commit(who, checkout):
+    import stamp
+    check = stamp.check(checkout)
+    if check:
+        return check
     names = subprocess.run(["git", "diff", "--cached", "--name-only", "-z"], capture_output=True,
                            text=True).stdout.split("\0")
     state = st.read()
     refused = []
     for name in filter(None, names):
-        path = os.path.realpath(settings.REPO / name)
+        path = checkout / name
         owner = st.claim_owner(state, path)
         if owner and owner != who:
             refused.append(f"{name} (claimed by {owner})")
@@ -59,15 +39,27 @@ def pre_commit(who):
 
 
 def main():
-    who = agent()
-    if who is None:
+    identity = settings.shell_identity()
+    if identity is None:
         return 0
+    checkout, board = settings.checkout_for(os.getcwd())
+    if board is None and os.environ.get("GIT_DIR"):
+        # Git's pre-push runs from the Git directory in bare repositories.
+        board = next((item for item in settings.BOARDS.values()
+                      if item.common_dir and os.path.realpath(os.environ["GIT_DIR"]) == str(item.common_dir)), None)
+    if board is None:
+        return 0
+    settings.select_board(board)
     hook = os.environ.get("HOOK", "")
     if hook == "pre-push":
         print("Collab rules (4.1): agents never push; Stan pushes himself.", file=sys.stderr)
         return 1
     if hook == "pre-commit":
-        return pre_commit(who)
+        who = st.bound_agent(st.read(), *identity)
+        if not who:
+            print("Collab rules: no participant is bound to this native session on this board.", file=sys.stderr)
+            return 1
+        return pre_commit(who, checkout)
     return 0
 
 

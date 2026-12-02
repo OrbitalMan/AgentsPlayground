@@ -188,15 +188,21 @@ def hook_change(path, remove):
     return (path, replacement, 0o755) if replacement != old else None
 
 
+def git_hook_dir(board):
+    if board.common_dir is None:
+        raise SystemExit(f"{board.repo}: board requires a Git checkout")
+    hooks = board.common_dir / "hooks"
+    configured = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+        cwd=board.repo, text=True).strip()
+    if Path(configured).resolve() != hooks.resolve():
+        raise SystemExit(f"{board.repo} uses a custom Git hook path. Integrate the hooks there explicitly.")
+    return hooks
+
+
 def plan(remove, home=None, hooks=None):
     home = HOME if home is None else home
-    if hooks is None:
-        hooks = settings.REPO / ".git" / "hooks"
-        configured = subprocess.check_output(
-            ["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
-            cwd=settings.REPO, text=True).strip()
-        if Path(configured).resolve() != hooks.resolve():
-            raise SystemExit("The repository uses a custom Git hook path. Integrate the hooks there explicitly.")
+    hook_dirs = [hooks] if hooks is not None else [git_hook_dir(board) for board in settings.BOARDS.values()]
     changes = [
         config_change(home / ".claude" / "settings.json", "hooks", claude_hooks(), remove, statusline=True),
         config_change(home / ".codex" / "hooks.json", "hooks", codex_hooks(), remove),
@@ -208,7 +214,8 @@ def plan(remove, home=None, hooks=None):
     # the workspace-scoped adapter and the repository hook.
     if remove and existing == LEGACY_PREFIX_RULES:
         changes.append((path, None, None))
-    changes.extend(hook_change(hooks / name, remove) for name in ("pre-commit", "pre-push"))
+    for directory in hook_dirs:
+        changes.extend(hook_change(directory / name, remove) for name in ("pre-commit", "pre-push"))
     planned = [change for change in changes if change is not None]
     for path, _, _ in planned:
         if path.is_symlink() or path.resolve() != path.absolute():

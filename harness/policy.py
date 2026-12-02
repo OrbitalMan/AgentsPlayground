@@ -81,6 +81,10 @@ def check_write(state, agent, path, auto=True):
         return None
     if kind == "collab":
         return check_collab_write(state, agent, path)
+    _, board = settings.checkout_for(path)
+    if board is not None and board.name != settings.BOARD:
+        return f"{short(path)} belongs to board {board.name}; work from that board's checkout"
+    path = settings.claim_path(path)
     if not any(under(path, root) for root in settings.CLAIM_ROOTS) or any(
             under(path, ex) for ex in settings.CLAIM_EXEMPT):
         return None
@@ -319,6 +323,11 @@ def judge_harness_script(ctx, seg, script):
         return ["OWNER is for Stan's own terminal"]
     if not script:
         return []
+    if canon(script) in (canon(settings.CLI), canon(settings.WATCHER)):
+        requested = seg.env.get("BOARD") or os.environ.get("BOARD")
+        target = settings.resolve_board(cwd=seg.cwd)
+        if (requested or target.name) != settings.BOARD:
+            return [f"run collaboration commands on the active board ({settings.BOARD})"]
     if canon(script) == canon(settings.CLI):
         if seg.env.get("AGENT") != ctx.agent:
             return [f"run the collab CLI as yourself: AGENT={ctx.agent} ACTION=... {CLI}"]
@@ -328,7 +337,10 @@ def judge_harness_script(ctx, seg, script):
             return [f"run your own watcher: AGENT={ctx.agent} bash {settings.WATCHER}"]
         return []
     if canon(script) == canon(settings.HARNESS / "stamp.py"):
-        return ["validation stamps come only from AgentsPlayground/misc_scripts/validate.sh"]
+        if settings.HL2_WORKSPACE:
+            return ["validation stamps come only from AgentsPlayground/misc_scripts/validate.sh"]
+        _, board = settings.checkout_for(seg.cwd)
+        return [] if board and board.name == settings.BOARD else ["validate from the active board's checkout"]
     if under(script, settings.HARNESS) and not os.path.basename(script).startswith("test_"):
         if ctx.state["lead"] != ctx.agent:
             return [f"only the lead runs the collab harness scripts directly; use the CLI ({CLI})"]
@@ -648,6 +660,9 @@ def judge_git(ctx, seg, depth=0):
     if repo is None:
         return reasons
     shared = repo == "shared"
+    _, board = settings.checkout_for(shell.resolve(git_dir, gcwd) if git_dir else gcwd)
+    if board is not None and board.name != settings.BOARD and sub not in GIT_READ:
+        return reasons + [f"git {sub} targets board {board.name}; work from that board's checkout"]
     if sub not in GIT_BUILTINS and depth < 3:
         alias = ctx.cached(("alias", gcwd, sub), lambda: run(["git", "config", "--get", f"alias.{sub}"],
                                                              cwd=existing_dir(gcwd)))
@@ -681,7 +696,7 @@ def judge_git(ctx, seg, depth=0):
         top = run(["git", "rev-parse", "--show-toplevel"], cwd=existing_dir(gcwd))
         head = run(["git", "rev-parse", "HEAD"], cwd=existing_dir(gcwd))
         if top and head:
-            ctx.state["heads"][top] = head
+            ctx.state["heads"].setdefault(ctx.agent, {})[top] = head
     return reasons
 
 
@@ -736,7 +751,7 @@ def git_repo(ctx, gcwd, git_dir, known):
         return "shared" if ctx.in_scope else None
     if common is None:
         return "worktree" if in_scope else None
-    if canon(common) != canon(settings.REPO / ".git"):
+    if canon(common) != canon(settings.BOARDS[settings.BOARD].common_dir or settings.REPO / ".git"):
         return "worktree" if in_scope else None
     return "shared" if top and canon(top) == canon(settings.REPO) else "worktree"
 

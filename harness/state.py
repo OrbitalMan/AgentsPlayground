@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import re
 import subprocess
 import tempfile
@@ -91,7 +92,9 @@ def save_if_changed(path, before, state):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, indent=1, sort_keys=True))
     if path.exists():
-        os.replace(path, path.with_suffix(".bak"))
+        backup = path.with_suffix(".bak.tmp")
+        shutil.copyfile(path, backup)
+        os.replace(backup, path.with_suffix(".bak"))
     os.replace(temporary, path)
 
 
@@ -301,7 +304,7 @@ def id_busy(state, candidate, pending_ends=None):
     info = state["agents"].get(candidate, {})
     if info.get("status") == "active" or alive(state, candidate):
         return True
-    if state.get("lead") == candidate:
+    if state.get("lead") == candidate and (info or candidate != settings.DEFAULT_LEAD):
         return True
     if candidate in state.get("claims", {}).values():
         return True
@@ -318,11 +321,21 @@ def id_busy(state, candidate, pending_ends=None):
     return False
 
 
+def bound_agent(state, platform, session):
+    if not session:
+        return None
+    bound = state.get("sessions", {}).get(f"{platform}:{session}")
+    if bound:
+        return bound
+    return next((agent for agent, info in state["agents"].items()
+                 if settings.platform_of(agent) == platform and info.get("session") == session), None)
+
+
 def resolve_session_agent(state, platform, session, preferred=None, allocate=False):
     sessions = state.setdefault("sessions", {})
     skey = f"{platform}:{session}" if session else ""
-    if skey and skey in sessions:
-        bound = sessions[skey]
+    bound = bound_agent(state, platform, session)
+    if bound:
         if preferred and preferred != bound:
             raise Refused(f"session is already bound to {bound}")
         return bound
@@ -401,7 +414,7 @@ def norm(path):
 
 def claim_owner(state, path):
     """The agent holding `path`: an exact file claim, or the deepest claimed folder above it."""
-    path = norm(path)
+    path = norm(settings.claim_path(path))
     best, owner = -1, None
     for claimed, agent in state["claims"].items():
         if path == claimed or path.startswith(claimed.rstrip("/") + "/"):

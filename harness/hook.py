@@ -99,12 +99,12 @@ def code_mode_commands(tool_input):
     return "\n".join(commands)
 
 
-def trace(data):
+def trace(agent, data):
     """Opt-in (touch .state/trace-on): records event, tool and input field names, never values."""
     if not (settings.STATE_DIR / "trace-on").exists():
         return
     call = data.get("toolCall") or {}
-    line = {"t": time.strftime("%H:%M:%S"), "agent": os.environ.get("AGENT"),
+    line = {"t": time.strftime("%H:%M:%S"), "agent": agent,
             "event": data.get("hook_event_name") or data.get("hookEventName"),
             "tool": data.get("tool_name") or call.get("name"),
             "fields": sorted((data.get("tool_input") or call.get("args") or {}).keys())}
@@ -165,17 +165,20 @@ def main():
     if agent not in settings.AGENTS:
         return
     try:
-        trace(data)
-    except OSError:
-        pass
-    try:
         import events
         event = normalize(agent, data)
-        if event.kind == "SessionStart" and os.environ.get("CLAUDE_ENV_FILE"):
-            # The git hooks tell agents from Stan by this variable in the agent's shells.
-            with open(os.environ["CLAUDE_ENV_FILE"], "a") as env_file:
-                env_file.write(f"export COLLAB_AGENT={agent}\n")
-        emit(agent, event.kind, events.decide(event))
+        board = settings.resolve_board(cwd=event.cwd, paths=event.paths)
+        with settings.board_scope(board):
+            decision = events.decide(event)
+            try:
+                trace(event.agent, data)
+            except OSError:
+                pass
+            if (agent == "claude" and event.kind == "SessionStart" and event.session
+                    and os.environ.get("CLAUDE_ENV_FILE")):
+                with open(os.environ["CLAUDE_ENV_FILE"], "a") as env_file:
+                    env_file.write(f"export COLLAB_SESSION={shlex.quote(event.session)}\n")
+            emit(agent, event.kind, decision)
     except Exception:  # noqa: BLE001 - the fallback decides
         fallback(agent, data, traceback.format_exc())
 

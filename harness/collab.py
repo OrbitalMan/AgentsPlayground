@@ -22,6 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import policy
 import settings  # noqa: E402
 import state as st  # noqa: E402
 
@@ -149,7 +150,13 @@ def paths():
     raw = env("PATHS").replace("\n", ";")
     out = []
     for item in filter(None, (p.strip() for p in raw.split(";"))):
-        path = st.norm(os.path.join(settings.ROOT, item) if not os.path.isabs(item) else item)
+        given = os.path.join(settings.ROOT, item) if not os.path.isabs(item) else item
+        if policy.protected(given) == "collab":
+            raise Refused(f"{item} is managed collaboration state or logs")
+        _, board = settings.checkout_for(given)
+        if board is not None and board.name != settings.BOARD:
+            raise Refused(f"{item} belongs to board {board.name}")
+        path = st.norm(settings.claim_path(given))
         if not any(path == st.norm(r) or path.startswith(st.norm(r) + "/") for r in settings.CLAIM_ROOTS):
             raise Refused(f"{item} is outside the configured claimable folders")
         out.append(path)
@@ -196,7 +203,8 @@ def release(state, agent, owner, workflow=None):
 def activate_session(state, agent, workflow=None):
     """Refresh an explicitly started session while holding the state lock."""
     platform = settings.platform_of(agent)
-    session = env("CODEX_THREAD_ID") if platform == "codex" else None
+    identity = settings.shell_identity()
+    session = identity[1] if identity and identity[0] == platform else None
     if st.platform_usage_paused(state, agent):
         raise Refused("this platform signed off at its usage limit; wait for its reset")
     st.resolve_session_agent(state, platform, session, preferred=agent, allocate=False)
@@ -363,7 +371,8 @@ def main():
     board_name = env("BOARD") or None
     workflow = env("WORKFLOW") or None
     # OWNER is Stan's: it counts only in a terminal that no agent runs.
-    agent_shell = any(os.environ.get(k) for k in ("COLLAB_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"))
+    identity = settings.shell_identity()
+    agent_shell = identity is not None
     owner = env("OWNER") == "1" and not agent_shell
     if action in ("post", "ack"):
         read_body()
@@ -385,14 +394,21 @@ def main():
     try:
         with st.locked() as state:
             platform = settings.platform_of(agent)
-            session = env("CODEX_THREAD_ID") if platform == "codex" else None
+            session = identity[1] if identity and identity[0] == platform else None
+            if identity and action not in READ_ONLY_ACTIONS:
+                if identity[0] != platform:
+                    raise Refused("AGENT must match the native session platform")
+                if not session:
+                    raise Refused("the native session ID is unavailable")
+                bound = st.bound_agent(state, platform, session)
+                explicit_start = action == "start" or (action == "lead" and env("OP") == "take")
+                if bound != agent and (bound or not explicit_start):
+                    raise Refused(f"native session must act as its bound participant ({bound or 'unregistered'})")
             info = state["agents"].get(agent, {})
             explicit_start = action == "start" or (action == "lead" and env("OP") == "take")
             if not explicit_start and info.get("status") != "ended":
                 if action not in READ_ONLY_ACTIONS:
                     st.heartbeat(state, agent, session=session, workflow=workflow)
-                elif action == "status" and workflow is not None and info:
-                    info["workflow"] = workflow
             result = ACTIONS[action](state, agent, owner, workflow=workflow)
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)

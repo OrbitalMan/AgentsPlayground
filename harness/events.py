@@ -41,7 +41,9 @@ class Decision:
 
 def in_scope(event):
     places = [event.cwd] + event.paths
-    return any(p and any(policy.under(p, r) for r in settings.SCOPE_ROOTS) for p in places)
+    return any(p and (any(policy.under(p, r) for r in settings.SCOPE_ROOTS)
+                      or (board := settings.checkout_for(p)[1]) is not None and board.name == settings.BOARD)
+               for p in places)
 
 
 def agent_pid():
@@ -81,7 +83,31 @@ def safe_append(state, agent, kind, subject, body):
 
 
 def decide(event):
-    if event.agent == "codex" and event.kind in ("PostToolUse", "Stop", "UserPromptSubmit") and in_scope(event):
+    board = settings.resolve_board(cwd=event.cwd, paths=event.paths)
+    with settings.board_scope(board):
+        if event.kind == "SessionEnd" and event.session:
+            platform = settings.platform_of(event.agent)
+            for candidate in settings.BOARDS.values():
+                with settings.board_scope(candidate):
+                    agent = st.bound_agent(st.read(), platform, event.session)
+                    if agent:
+                        session_end(Event(agent=agent, kind=event.kind, session=event.session, reason=event.reason))
+            return Decision()
+        if event.session and in_scope(event):
+            with st.locked() as state:
+                platform = settings.platform_of(event.agent)
+                bound = st.bound_agent(state, platform, event.session)
+                if not bound and event.kind != "StopFailure":
+                    bound = st.resolve_session_agent(state, platform, event.session, allocate=True)
+                    touch(state, Event(agent=bound, kind=event.kind, session=event.session), force=True)
+                if not bound:
+                    return Decision()
+                event.agent = bound
+        return decide_on_board(event)
+
+
+def decide_on_board(event):
+    if settings.platform_of(event.agent) == "codex" and event.kind in ("PostToolUse", "Stop", "UserPromptSubmit") and in_scope(event):
         try:
             usage.handoff(event.agent, event.session, usage.codex_limits(event.transcript))
         except (OSError, TimeoutError, st.Corrupt):
@@ -89,10 +115,6 @@ def decide(event):
     if event.kind == "PreToolUse":
         return pre_tool(event)
     if not in_scope(event):
-        if event.kind == "SessionEnd" and event.session:
-            active = st.read()["agents"].get(event.agent, {})
-            if active.get("session") == event.session:
-                return session_end(event)
         return Decision()
     handler = {"PostToolUse": post_tool, "Stop": stop, "SessionStart": session_start,
                "SessionEnd": session_end, "StopFailure": stop_failure,
@@ -137,7 +159,8 @@ def post_tool(event):
     if not event.shell or not re.search(r"\bgit\b", event.shell):
         return usage_context(event)
     with st.locked() as state:
-        for top, before in list(state["heads"].items()):
+        heads = state["heads"].get(event.agent, {})
+        for top, before in list(heads.items()):
             head = policy.run(["git", "rev-parse", "HEAD"], cwd=top)
             if not head or head == before:
                 continue
@@ -149,7 +172,9 @@ def post_tool(event):
             for commit in new:
                 if commit[:10] not in pending:
                     pending.append(commit[:10])
-            del state["heads"][top]
+            del heads[top]
+        if not heads:
+            state["heads"].pop(event.agent, None)
     return usage_context(event)
 
 
@@ -181,7 +206,7 @@ def stop(event):
             reasons.append(
                 f"Awaiting handoff from {', '.join(settings.display_name(o) for o in others)}: keep a collab watcher running "
                 f"in the background (rule 1.5) and rerun it after each wake: "
-                f"AGENT={event.agent} bash {settings.WATCHER}")
+                f"AGENT={event.agent} BOARD={settings.BOARD} bash {settings.WATCHER}")
         elif others and settings.platform_of(event.agent) == "codex":
             reasons.append("Await the running collaboration watcher's result in this turn. "
                            "An unattended shell process cannot deliver a new assignment by itself.")

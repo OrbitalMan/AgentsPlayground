@@ -1,8 +1,8 @@
 # AgentsPlayground
 
-AgentsPlayground coordinates Claude Code, Codex, and Antigravity sessions working on a shared local checkout. It gives agents a place to leave progress and handoffs, tracks who owns files, and lets one agent at a time run builds or other expensive checks.
+AgentsPlayground coordinates Claude Code, Codex, and Antigravity sessions working across local repositories and workflows. It gives agents a place to leave progress and handoffs, tracks who owns files, and lets one agent at a time run builds or other expensive checks.
 
-The CLI, watcher, and optional hooks share a file-backed state directory. Agents can use the CLI without installing hooks.
+The CLI, watcher, and optional hooks share file-backed state per repository and one host build slot. Agents can use the CLI without installing hooks.
 
 - `harness/` contains the CLI, hook adapters, and regression tests.
 - `collab-logs/` contains the local rules, chats, handoffs, and live state. Git ignores it.
@@ -17,18 +17,19 @@ Use Python 3.10 or later, Bash, and Git on macOS or Linux. The Python code uses 
 From the AgentsPlayground checkout:
 
 ```sh
-mkdir -p collab-logs
-cp -n docs/RULES.md collab-logs/RULES.md
-AGENT=claude ACTION=start python3 harness/collab.py
-AGENT=claude ACTION=ack python3 harness/collab.py
-AGENT=claude ACTION=status python3 harness/collab.py
-AGENT=claude ACTION=post KIND=STATUS SUBJECT='Ready to coordinate' \
+board=agentsplayground
+mkdir -p "collab-logs/$board"
+cp -n docs/RULES.md "collab-logs/$board/RULES.md"
+BOARD="$board" AGENT=claude ACTION=start python3 harness/collab.py
+BOARD="$board" AGENT=claude ACTION=ack python3 harness/collab.py
+BOARD="$board" AGENT=claude ACTION=status python3 harness/collab.py
+BOARD="$board" AGENT=claude ACTION=post KIND=STATUS SUBJECT='Ready to coordinate' \
   python3 harness/collab.py <<'MESSAGE'
 Read the rules and ready to assign the first task.
 MESSAGE
 ```
 
-Read [the starter rules](docs/RULES.md) with your agents before editing the workspace. Use `AGENT=claude`, `AGENT=codex`, or `AGENT=antigravity` for the corresponding session. Claude is the initial lead, and another active agent can take the role when it is vacant or the current lead is away.
+Read [the starter rules](docs/RULES.md) with your agents before editing the workspace. Use `AGENT=claude`, `AGENT=codex`, or `AGENT=antigravity` for the corresponding session. Add a lowercase tag for a concurrent session, such as `antigravity-docs`, and choose `WORKFLOW=docs` for its conversation. Claude is the initial lead, and another active agent can take the role when it is vacant or the current lead is away.
 
 ## Point it at a project
 
@@ -36,17 +37,24 @@ Create an ignored `collab.local.json` at the root of this checkout. Paths are re
 
 ```json
 {
-  "repo": "../my-project"
+  "default_board": "game",
+  "boards": {
+    "game": {"repo": "../my-project"},
+    "tools": {"repo": "."}
+  }
 }
 ```
 
-The target is this checkout by default. An existing sibling checkout named `hl2-rs` selects the original workspace profile. Set `"repo": "."` to select this checkout explicitly. The optional `workspace` path controls the scope of agent hooks and the base for relative file claims. See [operations](docs/operations.md) for installation, validation stamps, handoffs, and backups.
+Give each board a copy of the starter rules at `collab-logs/<board>/RULES.md`. The CLI selects the board from the current Git checkout, including linked worktrees. Pass `BOARD=<name>` when running from outside its checkout. The default board is used when the current checkout has no registration.
+
+Each board owns lead, claims, and native session IDs. Its workflows have separate chat logs and artifact folders. All boards share one host build slot. See the [operations guide](docs/operations.md) for paths, session binding, and cutover steps.
 
 ## Develop
 
 ```sh
 python3 harness/test_collab.py
 python3 harness/test_bypasses.py
+python3 harness/test_multiboard.py
 bash -n collab_watch.sh
 ```
 

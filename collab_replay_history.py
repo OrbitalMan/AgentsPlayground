@@ -2,7 +2,7 @@
 """Evaluate past workspace shell calls against the collaboration policy without running them.
 
 Optional settings: REPLAY_LIMIT (unique calls per agent, 0 for all), REPLAY_DATE (YYYY-MM-DD),
-REPLAY_LABEL (an optional report filename suffix).
+REPLAY_LABEL (an optional report filename suffix), BOARD, WORKFLOW.
 Only fixed vocabulary, counts and redacted command shapes go in the report.
 """
 
@@ -222,14 +222,21 @@ def main():
         raise SystemExit("REPLAY_LABEL must use lowercase letters, digits, or hyphens.")
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HARNESS))
-    report_dir = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
+    report_root = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
+    workflow = os.environ.get("WORKFLOW") or "default"
+    board_name = os.environ.get("BOARD") or None
     with tempfile.TemporaryDirectory(prefix="collab-history-") as folder:
         os.environ["COLLAB_DIR"] = folder
         import events
         import settings
         import state as st
+        board = settings.resolve_board(explicit=board_name, cwd=os.getcwd())
+        settings.select_board(board)
+        if not settings.valid_workflow(workflow):
+            raise SystemExit("WORKFLOW must be a lowercase workflow slug.")
         ROOT, REPO = settings.ROOT, settings.REPO
 
+        settings.RULES.parent.mkdir(parents=True, exist_ok=True)
         settings.RULES.write_text("# Replay fixture\n\nVersion: 4 (test)\n", encoding="utf-8")
         claude_dir = Path.home() / ".claude" / "projects" / str(REPO).replace("/", "-")
         codex_dir = Path.home() / ".codex" / "sessions"
@@ -243,7 +250,7 @@ def main():
         ):
             lines.extend(report_agent(agent, replay(agent, paths, extract, events, st, limit)))
     suffix = f"-{label}" if label else ""
-    report = report_dir / f"codex-replay-{report_day}{suffix}.md"
+    report = report_root / board.name / "workflows" / workflow / "artifacts" / "codex" / f"codex-replay-{report_day}{suffix}.md"
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text("\n".join(lines), encoding="utf-8")
     print(report)

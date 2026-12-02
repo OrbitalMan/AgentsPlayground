@@ -95,6 +95,9 @@ def _git_common_dir(path):
         out = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
             cwd=path,
+            # Git hooks inherit repository-local variables from the triggering worktree.
+            # Resolve each registered checkout from its own directory.
+            env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
             capture_output=True,
             text=True,
             timeout=3,
@@ -127,20 +130,19 @@ def _make_board(name, repo, workspace, collab_root):
 def _load_registry():
     cfg_path = _config_file()
     cfg = _load_config(cfg_path)
-    collab_root = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
+    collab_root = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs").resolve()
     boards = {}
     if isinstance(cfg.get("boards"), dict) and cfg["boards"]:
-        for raw_name, entry in cfg["boards"].items():
-            if not isinstance(entry, dict):
-                continue
-            name = normalize_board_name(raw_name) if not valid_board(raw_name) else raw_name
+        for name, entry in cfg["boards"].items():
+            if not isinstance(entry, dict) or not valid_board(name) or "repo" not in entry:
+                raise ValueError(f"board {name!r} needs a valid name and a repo path")
             repo = _configured_path(cfg_path, entry.get("repo"), PLAYGROUND)
             hl2_ws = repo.name == "hl2-rs" and repo != PLAYGROUND
             ws = _configured_path(cfg_path, entry.get("workspace"), repo.parent if hl2_ws else repo)
             boards[name] = _make_board(name, repo, ws, collab_root)
         default_name = cfg.get("default_board") or next(iter(boards))
         if default_name not in boards:
-            default_name = next(iter(boards))
+            raise ValueError(f"default board {default_name!r} is not registered")
     else:
         legacy_repo = PLAYGROUND.parent / "hl2-rs"
         default_repo = legacy_repo if (legacy_repo / ".git").exists() else PLAYGROUND
@@ -150,6 +152,9 @@ def _load_registry():
         name = cfg.get("board") or normalize_board_name(repo.name)
         boards[name] = _make_board(name, repo, ws, collab_root)
         default_name = name
+    locations = [board.common_dir or board.repo for board in boards.values()]
+    if len(locations) != len(set(locations)):
+        raise ValueError("register each Git repository under only one board")
     return cfg_path, cfg, collab_root, boards, default_name
 
 
@@ -229,6 +234,8 @@ def select_board(board_or_name):
     CLAIM_EXEMPT = [REPO / "artifacts", REPO / "target", REPO / ".git", PLAYGROUND / ".git"]
     SHARED_SCRATCH = [MISC_SCRIPTS / name for name in ("runner.sh", "runner.py")] if HL2_WORKSPACE else []
     HARNESS_FILES = _base_harness_files(REPO, HL2_WORKSPACE)
+    if board.common_dir is not None:
+        HARNESS_FILES.extend(board.common_dir / name for name in ("hooks", "config", "worktrees", "info"))
     READ_ONLY = [
         HOME / "Library/Application Support/Steam/steamapps/common/Half-Life 2",
         HOME / "Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam/steamapps/common/Half-Life 2",
@@ -247,33 +254,51 @@ def board_scope(board_or_name):
         select_board(prev)
 
 
+def checkout_for(path):
+    """Return the nearest checkout and its registered board, if any."""
+    place = Path(path).expanduser().resolve()
+    for checkout in (place, *place.parents):
+        marker = checkout / ".git"
+        if not marker.exists():
+            continue
+        common = marker.resolve() if marker.is_dir() else _git_common_dir(checkout)
+        return checkout, next((board for board in BOARDS.values() if common and board.common_dir == common), None)
+    return None, None
+
+
 def resolve_board(explicit=None, cwd=None, paths=()):
     if explicit:
         if explicit not in BOARDS:
             raise ValueError(f"unknown board {explicit!r}; registered: {', '.join(sorted(BOARDS))}")
         return BOARDS[explicit]
-    candidates = [p for p in [cwd, *paths] if p]
-    for cand in candidates:
-        cdir = Path(os.path.realpath(str(cand)))
-        if cdir.is_file():
-            cdir = cdir.parent
-        common = _git_common_dir(cdir) if cdir.exists() else None
-        if common:
-            for board in BOARDS.values():
-                if board.common_dir and os.path.realpath(board.common_dir) == os.path.realpath(common):
-                    return board
-        real = os.path.realpath(str(cand))
-        folded = real.casefold() if CASE_FOLD else real
-        best_len, best_board = -1, None
-        for board in BOARDS.values():
-            repo_real = os.path.realpath(str(board.repo))
-            repo_cmp = repo_real.casefold() if CASE_FOLD else repo_real
-            if folded == repo_cmp or folded.startswith(repo_cmp.rstrip("/") + "/"):
-                if len(repo_cmp) > best_len:
-                    best_len, best_board = len(repo_cmp), board
-        if best_board is not None:
-            return best_board
+    for path in (cwd, *paths):
+        if path:
+            _, board = checkout_for(path)
+            if board is not None:
+                return board
     return BOARDS[DEFAULT_BOARD]
+
+
+def claim_path(path):
+    """Map a linked worktree path to the same claim key as the primary checkout."""
+    real = Path(path).expanduser().resolve()
+    checkout, board = checkout_for(real)
+    if board is not None and board.name == BOARD:
+        return board.repo / real.relative_to(checkout)
+    return real
+
+
+def shell_identity():
+    """Recognize native session markers. A display identity alone grants nothing."""
+    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_TOOL_CALL_ID"):
+        return "codex", os.environ.get("CODEX_THREAD_ID", "")
+    if os.environ.get("CLAUDECODE"):
+        return "claude", os.environ.get("COLLAB_SESSION", "")
+    if any(key.startswith(("ANTIGRAVITY", "AGY_")) for key in os.environ):
+        return "antigravity", os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("AGY_CONVERSATION_ID", "")
+    if os.environ.get("COLLAB_AGENT") or os.environ.get("COLLAB_SESSION"):
+        return platform_of(os.environ.get("COLLAB_AGENT")), ""
+    return None
 
 
 def reload_registry():
@@ -281,10 +306,6 @@ def reload_registry():
     config_path, config, COLLAB_ROOT, BOARDS, DEFAULT_BOARD = _load_registry()
     HOST_DIR = COLLAB_ROOT / ".host"
     select_board(DEFAULT_BOARD)
-
-HARNESS_NAMES = {".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json",
-                 ".codex/config.toml", ".agents/hooks.json", ".agent/hooks.json", "_agents/hooks.json"}
-
 
 select_board(DEFAULT_BOARD)
 
@@ -306,7 +327,7 @@ DATA_PROGRAMS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep"
                  "command", "builtin", "hash", "otool", "nm", "strings", "codesign", "lipo", "xxd",
                  "hexdump", "lsof", "vmmap", "leaks", "heap", "sample", "spctl", "mdls", "xattr", "log"}
 # Variables an agent never sets or clears: they decide who is acting.
-IDENTITY_VARS = re.compile(r"^(COLLAB_AGENT|COLLAB_CONFIG|COLLAB_DIR|OWNER|CLAUDECODE|CLAUDE_CODE_\w+|CODEX_\w+|ANTIGRAVITY\w*|AGY_\w+)$")
+IDENTITY_VARS = re.compile(r"^(COLLAB_AGENT|COLLAB_SESSION|COLLAB_CONFIG|COLLAB_DIR|OWNER|CLAUDECODE|CLAUDE_CODE_\w+|CODEX_\w+|ANTIGRAVITY\w*|AGY_\w+)$")
 # git settings an agent may give with -c / GIT_CONFIG_*; everything else can run programs or
 # bypass hooks.
 GIT_SAFE_CONFIG = ("color.", "advice.", "core.quotepath", "user.name", "user.email", "log.", "format.pretty",

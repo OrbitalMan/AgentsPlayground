@@ -70,9 +70,10 @@ def handoff(agent, session, values):
         return False
     reset, window, used = max(hit)
     with st.locked(timeout=1) as state:
-        info = state["agents"].get(agent, {})
-        if info.get("session") != session:
+        agent = st.bound_agent(state, settings.platform_of(agent), session)
+        if agent is None:
             return False
+        info = state["agents"].get(agent, {})
         if st.platform_usage_paused(state, agent):
             return True
         if info.get("status") != "active":
@@ -109,9 +110,13 @@ def main():
                 reading.append(f"{caption} {used:g}%")
         if reading:
             print(" · ".join(reading))
-        if isinstance(cwd, str) and any(policy.under(cwd, root) for root in settings.SCOPE_ROOTS):
-            if handoff("claude", data.get("session_id"), values):
-                print("Collab handoff recorded")
+        if isinstance(cwd, str) and cwd:
+            board = settings.resolve_board(cwd=cwd)
+            with settings.board_scope(board):
+                _, repo_board = settings.checkout_for(cwd)
+                in_scope = repo_board == board or any(policy.under(cwd, root) for root in settings.SCOPE_ROOTS)
+                if in_scope and handoff("claude", data.get("session_id"), values):
+                    print("Collab handoff recorded")
     except (OSError, ValueError, TimeoutError, st.Corrupt):
         pass
 
