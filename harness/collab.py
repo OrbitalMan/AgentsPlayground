@@ -16,6 +16,7 @@ Actions (settings in environment variables, an entry body on stdin):
 Stan's terminal may add OWNER=1 to skip the role checks (agents cannot: their hooks refuse it).
 """
 import hashlib
+import json
 import os
 import sys
 
@@ -309,8 +310,49 @@ def trace(state, agent, owner, workflow=None):
     return f"hook tracing {env('OP')}; log: {settings.STATE_DIR / 'trace.log'}"
 
 
+def peer_logs(state, agent, workflow=None):
+    """Daily logs of other participants in the workflow, newest first, as (path, sha256)."""
+    wf = workflow or st.agent_workflow(state, agent)
+    wf_dir = settings.WORKFLOWS_DIR / wf
+    found = []
+    if wf_dir.is_dir():
+        for path in wf_dir.glob("*-????-??-??.md"):
+            match = st.LOG_NAME.match(path.name)
+            if match and match.group("agent") != agent:
+                found.append(path)
+    found.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    return [(p, hashlib.sha256(p.read_bytes()).hexdigest()) for p in found]
+
+
+def watch_snapshot(state, agent, owner, workflow=None):
+    """A digest of what should wake a watcher: peer logs of its workflow, the board's RULES.md,
+    and the coordination fields (lead, claims, host build holder). Heartbeats and the
+    participant's own log never change it."""
+    rules = hashlib.sha256(settings.RULES.read_bytes()).hexdigest() if settings.RULES.is_file() else ""
+    snap = {"rules": rules, "lead": state["lead"], "claims": state["claims"],
+            "host_slot": st.host_slot_read(),
+            "peers": {p.name: digest for p, digest in peer_logs(state, agent, workflow)}}
+    return hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest()
+
+
+def watch_report(state, agent, owner, workflow=None):
+    slot = st.host_slot_read()
+    lines = [f"board {settings.BOARD}; lead {state['lead'] or 'none'}; "
+             f"build slot {slot['holder'] + ' (' + str(slot['board']) + ')' if slot.get('holder') else 'free'}"]
+    for path, _ in peer_logs(state, agent, workflow)[:3]:
+        lines.append(f"\n=== {path.relative_to(settings.COLLAB).as_posix()} ===")
+        lines.append("\n".join(path.read_text(errors="replace").splitlines()[-40:]))
+    return "\n".join(lines)
+
+
+def watch_dir(state, agent, owner, workflow=None):
+    return str(settings.STATE_DIR)
+
+
 ACTIONS = {"post": post, "ack": ack, "slot": slot, "claim": claim, "release": release, "lead": lead,
-           "status": status, "start": start, "verify": verify, "trace": trace}
+           "status": status, "start": start, "verify": verify, "trace": trace,
+           "watch-snapshot": watch_snapshot, "watch-report": watch_report, "watch-dir": watch_dir}
+READ_ONLY_ACTIONS = {"status", "watch-snapshot", "watch-report", "watch-dir"}
 
 
 def main():
@@ -347,9 +389,9 @@ def main():
             info = state["agents"].get(agent, {})
             explicit_start = action == "start" or (action == "lead" and env("OP") == "take")
             if not explicit_start and info.get("status") != "ended":
-                if action != "status":
+                if action not in READ_ONLY_ACTIONS:
                     st.heartbeat(state, agent, session=session, workflow=workflow)
-                elif workflow is not None and info:
+                elif action == "status" and workflow is not None and info:
                     info["workflow"] = workflow
             result = ACTIONS[action](state, agent, owner, workflow=workflow)
     except Refused as error:

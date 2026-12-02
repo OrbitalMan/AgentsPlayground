@@ -180,7 +180,7 @@ def stop(event):
         if others and not watching(event):
             reasons.append(
                 f"Awaiting handoff from {', '.join(settings.display_name(o) for o in others)}: keep a collab watcher running "
-                f"in the background (rule 1.5) and rerun it after each wake: OWN={event.agent}- "
+                f"in the background (rule 1.5) and rerun it after each wake: "
                 f"AGENT={event.agent} bash {settings.WATCHER}")
         elif others and settings.platform_of(event.agent) == "codex":
             reasons.append("Await the running collaboration watcher's result in this turn. "

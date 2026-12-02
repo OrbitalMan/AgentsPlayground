@@ -324,9 +324,8 @@ def judge_harness_script(ctx, seg, script):
             return [f"run the collab CLI as yourself: AGENT={ctx.agent} ACTION=... {CLI}"]
         return []
     if canon(script) == canon(settings.WATCHER):
-        own = seg.env.get("OWN", "")
-        if not own.startswith(ctx.agent) or seg.env.get("AGENT", ctx.agent) != ctx.agent:
-            return [f"run your own watcher: OWN={ctx.agent}- AGENT={ctx.agent} bash {settings.WATCHER}"]
+        if seg.env.get("AGENT") != ctx.agent:
+            return [f"run your own watcher: AGENT={ctx.agent} bash {settings.WATCHER}"]
         return []
     if canon(script) == canon(settings.HARNESS / "stamp.py"):
         return ["validation stamps come only from AgentsPlayground/misc_scripts/validate.sh"]

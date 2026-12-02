@@ -361,7 +361,8 @@ class Misc(unittest.TestCase):
         self.assertIn("as yourself", pre("codex", f"AGENT=claude ACTION=status python3 {cli}"))
         self.assertIn("Stan", pre("codex", f"OWNER=1 AGENT=codex ACTION=lead OP=take python3 {cli}"))
         self.assertIsNone(pre("codex", f"AGENT=codex ACTION=status python3 {cli}"))
-        self.assertIn("own watcher", pre("codex", f"OWN=claude- bash {settings.WATCHER}"))
+        self.assertIn("own watcher", pre("codex", f"AGENT=claude bash {settings.WATCHER}"))
+        self.assertIsNone(pre("codex", f"AGENT=codex bash {settings.WATCHER}"))
 
     def test_unacknowledged_rules_allow_only_reading(self):
         reset(acks={"claude": 3, "codex": 4, "antigravity": 4})
@@ -679,6 +680,82 @@ class MultiParticipants(unittest.TestCase):
         with st.locked() as state:
             chosen2 = st.resolve_session_agent(state, "claude", "sess-4", allocate=True)
         self.assertEqual(chosen2, "claude-4")
+
+
+class Watching(unittest.TestCase):
+    def setUp(self):
+        reset(lead="claude", alive=())
+        for agent, wf in (("antigravity", "physics"), ("antigravity-docs", "physics"),
+                          ("codex", "physics"), ("claude", "ui")):
+            with st.locked() as state:
+                st.heartbeat(state, agent, workflow=wf)
+
+    def run_cli(self, agent, action, stdin_text="", **options):
+        env = {**os.environ, "AGENT": agent, "ACTION": action, "OWNER": "0", "CODEX_THREAD_ID": "", **options}
+        return subprocess.run([sys.executable, str(settings.CLI)], env=env, input=stdin_text,
+                              text=True, capture_output=True)
+
+    def snapshot(self, agent="antigravity", **options):
+        result = self.run_cli(agent, "watch-snapshot", **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def post(self, agent, wf, subject="note"):
+        result = self.run_cli(agent, "post", "body", KIND="STATUS", SUBJECT=subject, WORKFLOW=wf)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_snapshot_ignores_heartbeats_own_log_and_artifacts(self):
+        before = self.snapshot()
+        with st.locked() as state:
+            st.heartbeat(state, "codex")
+        self.post("antigravity", "physics")
+        artifacts = settings.WORKFLOWS_DIR / "physics" / "artifacts" / "codex"
+        artifacts.mkdir(parents=True)
+        (artifacts / "capture.png").write_bytes(b"png")
+        (settings.WORKFLOWS_DIR / "physics" / ".DS_Store").write_bytes(b"x")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_snapshot_changes_on_sibling_peer_rules_lead_claims_and_host_slot(self):
+        seen = [self.snapshot()]
+        self.post("antigravity-docs", "physics")
+        seen.append(self.snapshot())
+        with open(settings.RULES, "a") as rules:
+            rules.write("\nchanged\n")
+        seen.append(self.snapshot())
+        with st.locked() as state:
+            state["claims"][st.norm(os.path.join(REPO, "x.rs"))] = "claude"
+        seen.append(self.snapshot())
+        with st.locked() as state:
+            state["lead"] = "codex"
+        seen.append(self.snapshot())
+        set_host_slot("codex")
+        seen.append(self.snapshot())
+        self.assertEqual(len(set(seen)), len(seen))
+
+    def test_snapshot_ignores_other_workflow_logs_but_not_their_coordination(self):
+        before = self.snapshot()
+        self.post("claude", "ui")
+        self.assertEqual(self.snapshot(), before)
+        set_host_slot("claude")
+        self.assertNotEqual(self.snapshot(), before)
+
+    def test_standby_is_scoped_to_the_workflow(self):
+        with st.locked() as state:
+            self.assertEqual(st.awaiting_handoff(state, "antigravity"), ["antigravity-docs", "codex"])
+            self.assertEqual(st.awaiting_handoff(state, "claude"), [])
+        decision = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO))
+        self.assertIsNone(decision.block)
+
+    def test_watcher_script_runs_and_registers_its_pid(self):
+        env = {**os.environ, "AGENT": "antigravity", "WORKFLOW": "physics", "INTERVAL": "1", "MAX": "2"}
+        result = subprocess.run(["bash", str(settings.WATCHER)], env=env, text=True,
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No collaboration changes", result.stdout)
+        self.assertFalse((settings.STATE_DIR / "watch-antigravity.pid").exists())
+        bad = subprocess.run(["bash", str(settings.WATCHER)], env={**env, "AGENT": "bogus"},
+                             text=True, capture_output=True)
+        self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":
