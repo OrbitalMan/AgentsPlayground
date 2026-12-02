@@ -1,8 +1,11 @@
-"""Paths and policy tables for the collaboration harness."""
+"""Paths, board resolution, and policy tables for the collaboration harness."""
+import contextlib
 import json
 import os
 import re
+import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
@@ -10,82 +13,283 @@ PLAYGROUND = HARNESS.parent
 MISC_SCRIPTS = PLAYGROUND / "misc_scripts"
 HOME = Path.home()
 CONFIG = PLAYGROUND / "collab.local.json"
-config_path = Path(os.environ.get("COLLAB_CONFIG") or CONFIG)
-config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-
-
-def configured_path(name, default):
-    value = config.get(name)
-    if value is None:
-        return default
-    return (config_path.resolve().parent / Path(value).expanduser()).resolve()
-
-
-legacy_repo = PLAYGROUND.parent / "hl2-rs"
-REPO = configured_path("repo", legacy_repo if (legacy_repo / ".git").exists() else PLAYGROUND)
-HL2_WORKSPACE = REPO.name == "hl2-rs" and REPO != PLAYGROUND
-ROOT = configured_path("workspace", REPO.parent if HL2_WORKSPACE else REPO)
-COLLAB = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
-STATE_DIR = COLLAB / ".state"
-RULES = COLLAB / "RULES.md"
 CLI = HARNESS / "collab.py"
 WATCHER = PLAYGROUND / "collab_watch.sh"
 HOOK_BACKUPS = PLAYGROUND / "local" / "hook-backups"
 # macOS volumes here are case-insensitive: paths compare case-folded.
 CASE_FOLD = sys.platform == "darwin"
 
-AGENTS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+PLATFORMS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+AGENTS = PLATFORMS
 DEFAULT_LEAD = "claude"
+DEFAULT_WORKFLOW = "default"
 # An agent whose hooks have not fired for this long, and that never announced its end, is gone.
 STALE_SECONDS = 45 * 60
 LOCK_TIMEOUT = 8.0
 
-# Sessions working here are in scope; elsewhere only the protected-path checks apply.
-SCOPE_ROOTS = [ROOT, REPO, PLAYGROUND]
-if HL2_WORKSPACE:
-    SCOPE_ROOTS.append(HOME / ".codex" / "worktrees")
-# Files under these need a claim (rule 3.1); artifacts and build output do not.
-CLAIM_ROOTS = [REPO, PLAYGROUND]
-if HL2_WORKSPACE:
-    CLAIM_ROOTS.append(ROOT / "HL2Wiki")
-CLAIM_EXEMPT = [REPO / "artifacts", REPO / "target", REPO / ".git", PLAYGROUND / ".git"]
-# Shared scratch files any agent may take while nobody holds them.
-SHARED_SCRATCH = [MISC_SCRIPTS / name for name in ("runner.sh", "runner.py")] if HL2_WORKSPACE else []
+PARTICIPANT_RE = re.compile(r"^(?P<platform>claude|codex|antigravity)(?:-(?P<tag>[a-z0-9]{1,20}))?$")
+WORKFLOW_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
-# Only the lead changes the harness, the hook configuration and what can redefine commands.
-HARNESS_FILES = [
-    HARNESS,
-    WATCHER,
-    CONFIG,
-    HOOK_BACKUPS,
-    REPO / ".git" / "hooks",
-    REPO / ".git" / "config",
-    REPO / ".git" / "config.worktree",
-    REPO / ".git" / "worktrees",
-    REPO / ".git" / "info",
-    HOME / ".gitconfig",
-    HOME / ".config" / "git",
-    HOME / ".claude" / "settings.json",
-    HOME / ".claude" / "settings.local.json",
-    HOME / ".codex" / "hooks.json",
-    HOME / ".codex" / "config.toml",
-    HOME / ".codex" / "rules",
-    HOME / ".codex" / "requirements.toml",
-    HOME / ".gemini" / "config" / "hooks.json",
-    HOME / ".gemini" / "config" / "plugins",
-    HOME / ".zshrc", HOME / ".zshenv", HOME / ".zprofile", HOME / ".bashrc", HOME / ".bash_profile",
-    HOME / ".profile", HOME / ".zlogin", HOME / ".zlogout", HOME / ".bash_login", HOME / ".bash_logout",
-]
-if HL2_WORKSPACE:
-    HARNESS_FILES.append(MISC_SCRIPTS / "validate.sh")
+
+def valid_agent(agent):
+    return bool(isinstance(agent, str) and PARTICIPANT_RE.fullmatch(agent))
+
+
+def platform_of(agent):
+    match = PARTICIPANT_RE.fullmatch(agent or "")
+    return match.group("platform") if match else None
+
+
+def display_name(agent):
+    match = PARTICIPANT_RE.fullmatch(agent or "")
+    if not match:
+        return agent
+    base = PLATFORMS[match.group("platform")]
+    tag = match.group("tag")
+    return f"{base}-{tag}" if tag else base
+
+
+def valid_workflow(name):
+    return bool(isinstance(name, str) and WORKFLOW_RE.fullmatch(name))
+
+
+def valid_board(name):
+    return bool(isinstance(name, str) and BOARD_RE.fullmatch(name))
+
+
+def normalize_board_name(name):
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", str(name).lower()).strip("._-")
+    return cleaned[:64] or "default"
+
+
+@dataclass(frozen=True)
+class Board:
+    name: str
+    repo: Path
+    workspace: Path
+    collab: Path
+    state_dir: Path
+    rules: Path
+    workflows_dir: Path
+    hl2_workspace: bool
+    common_dir: Path | None = None
+
+
+def _config_file():
+    return Path(os.environ.get("COLLAB_CONFIG") or CONFIG)
+
+
+def _load_config(cfg_path):
+    return json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+
+
+def _configured_path(cfg_path, value, default):
+    if value is None:
+        return default
+    return (cfg_path.resolve().parent / Path(value).expanduser()).resolve()
+
+
+def _git_common_dir(path):
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=path,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return Path(os.path.realpath(out.stdout.strip()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _make_board(name, repo, workspace, collab_root):
+    if not valid_board(name):
+        raise ValueError(f"invalid board name: {name!r}")
+    hl2_ws = repo.name == "hl2-rs" and repo != PLAYGROUND
+    collab = collab_root / name
+    return Board(
+        name=name,
+        repo=repo,
+        workspace=workspace,
+        collab=collab,
+        state_dir=collab / ".state",
+        rules=collab / "RULES.md",
+        workflows_dir=collab / "workflows",
+        hl2_workspace=hl2_ws,
+        common_dir=_git_common_dir(repo) if repo.exists() else None,
+    )
+
+
+def _load_registry():
+    cfg_path = _config_file()
+    cfg = _load_config(cfg_path)
+    collab_root = Path(os.environ.get("COLLAB_DIR") or PLAYGROUND / "collab-logs")
+    boards = {}
+    if isinstance(cfg.get("boards"), dict) and cfg["boards"]:
+        for raw_name, entry in cfg["boards"].items():
+            if not isinstance(entry, dict):
+                continue
+            name = normalize_board_name(raw_name) if not valid_board(raw_name) else raw_name
+            repo = _configured_path(cfg_path, entry.get("repo"), PLAYGROUND)
+            hl2_ws = repo.name == "hl2-rs" and repo != PLAYGROUND
+            ws = _configured_path(cfg_path, entry.get("workspace"), repo.parent if hl2_ws else repo)
+            boards[name] = _make_board(name, repo, ws, collab_root)
+        default_name = cfg.get("default_board") or next(iter(boards))
+        if default_name not in boards:
+            default_name = next(iter(boards))
+    else:
+        legacy_repo = PLAYGROUND.parent / "hl2-rs"
+        default_repo = legacy_repo if (legacy_repo / ".git").exists() else PLAYGROUND
+        repo = _configured_path(cfg_path, cfg.get("repo"), default_repo)
+        hl2_ws = repo.name == "hl2-rs" and repo != PLAYGROUND
+        ws = _configured_path(cfg_path, cfg.get("workspace"), repo.parent if hl2_ws else repo)
+        name = cfg.get("board") or normalize_board_name(repo.name)
+        boards[name] = _make_board(name, repo, ws, collab_root)
+        default_name = name
+    return cfg_path, cfg, collab_root, boards, default_name
+
+
+config_path, config, COLLAB_ROOT, BOARDS, DEFAULT_BOARD = _load_registry()
+HOST_DIR = COLLAB_ROOT / ".host"
+
+# Module-level active board state (mutated via select_board / board_scope).
+BOARD = DEFAULT_BOARD
+REPO = BOARDS[BOARD].repo
+ROOT = BOARDS[BOARD].workspace
+COLLAB = BOARDS[BOARD].collab
+STATE_DIR = BOARDS[BOARD].state_dir
+RULES = BOARDS[BOARD].rules
+WORKFLOWS_DIR = BOARDS[BOARD].workflows_dir
+HL2_WORKSPACE = BOARDS[BOARD].hl2_workspace
+
+SCOPE_ROOTS = []
+CLAIM_ROOTS = []
+CLAIM_EXEMPT = []
+SHARED_SCRATCH = []
+HARNESS_FILES = []
+READ_ONLY = []
+
+
+def _base_harness_files(repo, hl2_ws):
+    files = [
+        HARNESS,
+        WATCHER,
+        CONFIG,
+        HOOK_BACKUPS,
+        repo / ".git" / "hooks",
+        repo / ".git" / "config",
+        repo / ".git" / "config.worktree",
+        repo / ".git" / "worktrees",
+        repo / ".git" / "info",
+        HOME / ".gitconfig",
+        HOME / ".config" / "git",
+        HOME / ".claude" / "settings.json",
+        HOME / ".claude" / "settings.local.json",
+        HOME / ".codex" / "hooks.json",
+        HOME / ".codex" / "config.toml",
+        HOME / ".codex" / "rules",
+        HOME / ".codex" / "requirements.toml",
+        HOME / ".gemini" / "config" / "hooks.json",
+        HOME / ".gemini" / "config" / "plugins",
+        HOME / ".zshrc", HOME / ".zshenv", HOME / ".zprofile", HOME / ".bashrc", HOME / ".bash_profile",
+        HOME / ".profile", HOME / ".zlogin", HOME / ".zlogout", HOME / ".bash_login", HOME / ".bash_logout",
+    ]
+    if hl2_ws:
+        files.append(MISC_SCRIPTS / "validate.sh")
+    return files
+
+
+def select_board(board_or_name):
+    global BOARD, REPO, ROOT, COLLAB, STATE_DIR, RULES, WORKFLOWS_DIR, HL2_WORKSPACE
+    global SCOPE_ROOTS, CLAIM_ROOTS, CLAIM_EXEMPT, SHARED_SCRATCH, HARNESS_FILES, READ_ONLY
+    board = BOARDS[board_or_name] if isinstance(board_or_name, str) else board_or_name
+    BOARD = board.name
+    REPO = board.repo
+    ROOT = board.workspace
+    COLLAB = board.collab
+    STATE_DIR = board.state_dir
+    RULES = board.rules
+    WORKFLOWS_DIR = board.workflows_dir
+    HL2_WORKSPACE = board.hl2_workspace
+
+    SCOPE_ROOTS = [ROOT, REPO, PLAYGROUND]
+    if HL2_WORKSPACE:
+        SCOPE_ROOTS.append(HOME / ".codex" / "worktrees")
+    CLAIM_ROOTS = [REPO] if len(BOARDS) > 1 else [REPO, PLAYGROUND]
+    if len(BOARDS) > 1 and REPO == PLAYGROUND:
+        CLAIM_ROOTS = [PLAYGROUND]
+    if HL2_WORKSPACE:
+        CLAIM_ROOTS.append(ROOT / "HL2Wiki")
+        if PLAYGROUND not in CLAIM_ROOTS and len(BOARDS) == 1:
+            CLAIM_ROOTS.append(PLAYGROUND)
+    CLAIM_EXEMPT = [REPO / "artifacts", REPO / "target", REPO / ".git", PLAYGROUND / ".git"]
+    SHARED_SCRATCH = [MISC_SCRIPTS / name for name in ("runner.sh", "runner.py")] if HL2_WORKSPACE else []
+    HARNESS_FILES = _base_harness_files(REPO, HL2_WORKSPACE)
+    READ_ONLY = [
+        HOME / "Library/Application Support/Steam/steamapps/common/Half-Life 2",
+        HOME / "Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam/steamapps/common/Half-Life 2",
+        HOME / "Library/Application Support/hl2-rs/installation.json",
+    ] if HL2_WORKSPACE else []
+    return board
+
+
+@contextlib.contextmanager
+def board_scope(board_or_name):
+    prev = BOARDS.get(BOARD) or _make_board(BOARD, REPO, ROOT, COLLAB_ROOT)
+    board = select_board(board_or_name)
+    try:
+        yield board
+    finally:
+        select_board(prev)
+
+
+def resolve_board(explicit=None, cwd=None, paths=()):
+    if explicit:
+        if explicit not in BOARDS:
+            raise ValueError(f"unknown board {explicit!r}; registered: {', '.join(sorted(BOARDS))}")
+        return BOARDS[explicit]
+    candidates = [p for p in [cwd, *paths] if p]
+    for cand in candidates:
+        cdir = Path(os.path.realpath(str(cand)))
+        if cdir.is_file():
+            cdir = cdir.parent
+        common = _git_common_dir(cdir) if cdir.exists() else None
+        if common:
+            for board in BOARDS.values():
+                if board.common_dir and os.path.realpath(board.common_dir) == os.path.realpath(common):
+                    return board
+        real = os.path.realpath(str(cand))
+        folded = real.casefold() if CASE_FOLD else real
+        best_len, best_board = -1, None
+        for board in BOARDS.values():
+            repo_real = os.path.realpath(str(board.repo))
+            repo_cmp = repo_real.casefold() if CASE_FOLD else repo_real
+            if folded == repo_cmp or folded.startswith(repo_cmp.rstrip("/") + "/"):
+                if len(repo_cmp) > best_len:
+                    best_len, best_board = len(repo_cmp), board
+        if best_board is not None:
+            return best_board
+    return BOARDS[DEFAULT_BOARD]
+
+
+def reload_registry():
+    global config_path, config, COLLAB_ROOT, HOST_DIR, BOARDS, DEFAULT_BOARD
+    config_path, config, COLLAB_ROOT, BOARDS, DEFAULT_BOARD = _load_registry()
+    HOST_DIR = COLLAB_ROOT / ".host"
+    select_board(DEFAULT_BOARD)
+
 HARNESS_NAMES = {".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json",
                  ".codex/config.toml", ".agents/hooks.json", ".agent/hooks.json", "_agents/hooks.json"}
-# Nobody writes these (workspace AGENTS.md: the owned game is read-only; installation.json is Stan's).
-READ_ONLY = [
-    HOME / "Library/Application Support/Steam/steamapps/common/Half-Life 2",
-    HOME / "Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam/steamapps/common/Half-Life 2",
-    HOME / "Library/Application Support/hl2-rs/installation.json",
-] if HL2_WORKSPACE else []
+
+
+select_board(DEFAULT_BOARD)
+
+HARNESS_NAMES = {".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json",
+                 ".codex/config.toml", ".agents/hooks.json", ".agent/hooks.json", "_agents/hooks.json"}
 
 # A command, or a script it runs (followed two levels deep), is a build or measurement when it
 # mentions one of these outside comments and docstrings (rule 3.2).

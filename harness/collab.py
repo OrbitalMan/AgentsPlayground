@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """The collab CLI: the only writer of the collab logs and the state.
 
-  AGENT=<claude|codex|antigravity> ACTION=<action> python3 AgentsPlayground/harness/collab.py
+  AGENT=<platform[-tag]> [BOARD=<board>] [WORKFLOW=<slug>] ACTION=<action> python3 AgentsPlayground/harness/collab.py
 
 Actions (settings in environment variables, an entry body on stdin):
-  status                              lead, slot, agents, claims
-  start                               register a hookless session or return
-  post    KIND= SUBJECT= [HASH=] [END=1 LEAD_TO=]   append an entry to your log for today
+  status                              board, lead, host build slot, participants, claims
+  start                               register a session (and optional WORKFLOW=) or return
+  post    KIND= SUBJECT= [HASH=] [END=1 LEAD_TO=]   append an entry to your workflow log
   ack     [OBJECTIONS=]               acknowledge the current RULES.md version
-  slot    OP=claim|release|give [TO=] the build and measurement slot (rule 3.2)
-  claim   PATHS='a;b' [TO=]           claim files or folders (the lead assigns: rule 3.1)
+  slot    OP=claim|release|give [TO=] the host-wide build and measurement slot (rule 3.2)
+  claim   PATHS='a;b' [TO=]           claim files or folders on this board (rule 3.1)
   release PATHS='a;b' | ALL=1 [FROM=] give claims back
-  lead    OP=take|give [TO=]          the lead role (rules 1.1-1.4)
+  lead    OP=take|give [TO=]          the board lead role (rules 1.1-1.4)
   verify                              check that no log was edited behind the CLI
 Stan's terminal may add OWNER=1 to skip the role checks (agents cannot: their hooks refuse it).
 """
@@ -44,7 +44,7 @@ def read_body():
         BODY["text"] = sys.stdin.read(256 * 1024)
 
 
-def post(state, agent, owner):
+def post(state, agent, owner, workflow=None):
     kind = env("KIND").upper()
     subject = env("SUBJECT")
     text = body()
@@ -54,22 +54,25 @@ def post(state, agent, owner):
         raise Refused(f"a {kind} entry needs a body on stdin (rule 2.3)")
     if kind == "FINDINGS" and not __import__("re").search(r"\S+:\d+", text):
         raise Refused("FINDINGS need a file:line for each finding (rule 2.3)")
-    if kind == "QUESTION" and not any(n.lower() in (subject + text).lower() for n in [*settings.AGENTS, "stan"]):
-        raise Refused("a QUESTION names who should answer (rule 2.3)")
+    if kind == "QUESTION":
+        recipients = [*settings.PLATFORMS, *state["agents"].keys(), "stan"]
+        haystack = (subject + text).lower()
+        if not any(n.lower() in haystack for n in recipients):
+            raise Refused("a QUESTION names who should answer (rule 2.3)")
     if kind == "COMMIT":
         text = commit_lines(state, agent) + "\n\n" + text.strip()
     if kind == "HANDOFF" and env("END") == "1":
         was_lead = state["lead"] == agent
         target = env("LEAD_TO")
-        if target and (not was_lead or target == agent or target not in settings.AGENTS):
-            raise Refused("LEAD_TO= hands your own lead to another agent; you are not the lead or named yourself")
+        if target and (not was_lead or target == agent or not settings.valid_agent(target)):
+            raise Refused("LEAD_TO= hands your own lead to another participant; you are not the lead or named yourself")
         header = st.end_session(state, agent, subject or "session end", automatic=False)
         if target:
             state["lead"] = target
         if text.strip():
-            st.append(state, agent, "STATUS", "handoff notes", text)
+            st.append(state, agent, "STATUS", "handoff notes", text, workflow=workflow)
         return header
-    return st.append(state, agent, kind, subject, text)
+    return st.append(state, agent, kind, subject, text, workflow=workflow)
 
 
 def commit_lines(state, agent):
@@ -91,40 +94,53 @@ def commit_lines(state, agent):
             f"Files: {', '.join(files) or 'none'}. Their claims are released.")
 
 
-def ack(state, agent, owner):
+def ack(state, agent, owner, workflow=None):
     version = st.rules_version()
     state["acks"][agent] = version
     objections = env("OBJECTIONS") or "No objections."
-    return st.append(state, agent, "ACK", f"rules v{version}", objections)
+    return st.append(state, agent, "ACK", f"rules v{version}", objections, workflow=workflow)
 
 
-def slot(state, agent, owner):
+def slot(state, agent, owner, workflow=None):
     op, to = env("OP"), env("TO")
-    holder = state["slot"]
     lead = state["lead"] == agent or owner
-    if op == "claim":
-        if holder == agent:
-            return "you already hold the build slot"
-        if holder and st.alive(state, holder) and not owner:
-            raise Refused(f"the build slot is held by {holder}")
-        if not lead:
-            raise Refused(f"only the lead ({state['lead']}) takes or hands out the build slot (rule 3.2)")
-        state["slot"] = agent
-        return st.append(state, agent, "CLAIM", "build slot", f"Previous holder: {holder or 'none'}.")
-    if op == "release":
-        if holder != agent and not (lead and (not holder or not st.alive(state, holder))) and not owner:
-            raise Refused(f"the build slot is held by {holder or 'nobody'}, not you")
-        state["slot"] = None
-        return st.append(state, agent, "HANDOFF", "build released", f"Holder was {holder or 'nobody'}.")
-    if op == "give":
-        if to not in settings.AGENTS:
-            raise Refused("TO= names an agent")
-        if not lead:
-            raise Refused("only the lead hands out the build slot (rule 3.2)")
-        if holder and holder not in (agent, to) and st.alive(state, holder) and not owner:
-            raise Refused(f"the build slot is held by {holder}; it releases first")
-        state["slot"] = to
-        return st.append(state, agent, "HANDOFF", f"build slot to {settings.AGENTS[to]}", f"Previous holder: {holder or 'none'}.")
+    with st.host_slot_locked() as host_slot:
+        holder_board, holder = host_slot.get("board"), host_slot.get("holder")
+        if op == "claim":
+            if holder_board == settings.BOARD and holder == agent:
+                return "you already hold the build slot"
+            if holder and st.slot_holder_alive(state, host_slot) and not owner:
+                where = "" if holder_board == settings.BOARD else f" on {holder_board}"
+                raise Refused(f"the build slot is held by {holder}{where}")
+            if not lead:
+                raise Refused(f"only the lead ({state['lead']}) takes or hands out the build slot (rule 3.2)")
+            host_slot["board"] = settings.BOARD
+            host_slot["holder"] = agent
+            prev = f"{holder} ({holder_board})" if holder else "none"
+            return st.append(state, agent, "CLAIM", "build slot", f"Previous holder: {prev}.", workflow=workflow)
+        if op == "release":
+            mine = holder_board == settings.BOARD and holder == agent
+            stale_on_board = lead and (not holder or not st.slot_holder_alive(state, host_slot))
+            if not mine and not stale_on_board and not owner:
+                where = f" ({holder_board})" if holder_board else ""
+                raise Refused(f"the build slot is held by {holder or 'nobody'}{where}, not you")
+            prev = f"{holder} ({holder_board})" if holder else "nobody"
+            host_slot["board"] = None
+            host_slot["holder"] = None
+            return st.append(state, agent, "HANDOFF", "build released", f"Holder was {prev}.", workflow=workflow)
+        if op == "give":
+            if not settings.valid_agent(to):
+                raise Refused("TO= names a valid participant")
+            if not lead:
+                raise Refused("only the lead hands out the build slot (rule 3.2)")
+            if holder and not (holder_board == settings.BOARD and holder in (agent, to)) and st.slot_holder_alive(state, host_slot) and not owner:
+                where = "" if holder_board == settings.BOARD else f" on {holder_board}"
+                raise Refused(f"the build slot is held by {holder}{where}; it releases first")
+            prev = f"{holder} ({holder_board})" if holder else "none"
+            host_slot["board"] = settings.BOARD
+            host_slot["holder"] = to
+            return st.append(state, agent, "HANDOFF", f"build slot to {settings.display_name(to)}",
+                             f"Previous holder: {prev}.", workflow=workflow)
     raise Refused("OP=claim|release|give")
 
 
@@ -141,10 +157,10 @@ def paths():
     return out
 
 
-def claim(state, agent, owner):
+def claim(state, agent, owner, workflow=None):
     to = env("TO") or agent
-    if to not in settings.AGENTS:
-        raise Refused("TO= names an agent")
+    if not settings.valid_agent(to):
+        raise Refused("TO= names a valid participant")
     if state["lead"] != agent and not owner:
         scratch = {st.norm(p) for p in settings.SHARED_SCRATCH}
         if to != agent or not all(p in scratch for p in paths()):
@@ -160,69 +176,81 @@ def claim(state, agent, owner):
             del state["claims"][claimed]
         state["claims"][path] = to
     names = ", ".join(st.short(p) for p in wanted)
-    return st.append(state, agent, "CLAIM", f"files for {settings.AGENTS[to]}", f"{names}.")
+    return st.append(state, agent, "CLAIM", f"files for {settings.display_name(to)}", f"{names}.", workflow=workflow)
 
 
-def release(state, agent, owner):
+def release(state, agent, owner, workflow=None):
     whose = env("FROM") or agent
+    if not settings.valid_agent(whose):
+        raise Refused("FROM= names a valid participant")
     if whose != agent and state["lead"] != agent and not owner:
-        raise Refused("only the lead releases another agent's claims")
+        raise Refused("only the lead releases another participant's claims")
     gone = st.release_claims(state, whose, None if env("ALL") == "1" else set(paths()))
     if not gone:
         return "nothing to release"
-    return st.append(state, agent, "STATUS", f"released files of {settings.AGENTS[whose]}",
-                     ", ".join(st.short(p) for p in gone) + ".")
+    return st.append(state, agent, "STATUS", f"released files of {settings.display_name(whose)}",
+                     ", ".join(st.short(p) for p in gone) + ".", workflow=workflow)
 
 
-def activate_session(state, agent):
+def activate_session(state, agent, workflow=None):
     """Refresh an explicitly started session while holding the state lock."""
-    session = env("CODEX_THREAD_ID") if agent == "codex" else None
+    platform = settings.platform_of(agent)
+    session = env("CODEX_THREAD_ID") if platform == "codex" else None
+    if st.platform_usage_paused(state, agent):
+        raise Refused("this platform signed off at its usage limit; wait for its reset")
+    st.resolve_session_agent(state, platform, session, preferred=agent, allocate=False)
     info = state["agents"].setdefault(agent, {})
-    if st.usage_paused(info):
-        raise Refused("this agent signed off at its usage limit; wait for its reset")
-    if st.session_conflicts(info, session):
-        raise Refused("another session is active for this agent")
     was_active = st.alive(state, agent)
     if not was_active:
         info.pop("pid", None)
-    st.heartbeat(state, agent, session)
+    st.heartbeat(state, agent, session=session, workflow=workflow)
     return was_active
 
 
-def start(state, agent, owner):
-    if activate_session(state, agent):
-        return "session already active"
-    return st.append(state, agent, "STATUS", "session active (CLI)",
-                     "Registered an active session explicitly.")
+def start(state, agent, owner, workflow=None):
+    if activate_session(state, agent, workflow=workflow):
+        return f"session already active ({agent}, workflow={st.agent_workflow(state, agent)})"
+    wf = st.agent_workflow(state, agent)
+    return st.append(state, agent, "STATUS", f"session active (CLI, workflow={wf})",
+                     f"Registered an active session explicitly as {agent} in workflow {wf}.", workflow=wf)
 
 
-def lead(state, agent, owner):
+def lead(state, agent, owner, workflow=None):
     op, to = env("OP"), env("TO")
     current = state["lead"]
     if op == "take":
         if current and current != agent and st.alive(state, current) and not owner:
             raise Refused(f"{current} leads and is active; it hands the lead over (rule 1.4)")
-        was_active = activate_session(state, agent)
+        was_active = activate_session(state, agent, workflow=workflow)
         if current == agent:
             if not was_active:
                 return st.append(state, agent, "STATUS", "lead session active (CLI)",
-                                 "Registered an active session explicitly.")
+                                 "Registered an active session explicitly.", workflow=workflow)
             return "you are the lead"
         state["lead"] = agent
-        return st.append(state, agent, "CLAIM", "lead", f"Previous lead: {current or 'none'} (inactive or gone).")
+        return st.append(state, agent, "CLAIM", "lead", f"Previous lead: {current or 'none'} (inactive or gone).",
+                         workflow=workflow)
     if op == "give":
-        if to not in settings.AGENTS:
-            raise Refused("TO= names an agent")
+        if not settings.valid_agent(to):
+            raise Refused("TO= names a valid participant")
         if current != agent and not owner:
             raise Refused("only the lead hands the lead over")
         state["lead"] = to
-        return st.append(state, agent, "HANDOFF", f"lead handed to {settings.AGENTS[to]}", "")
+        return st.append(state, agent, "HANDOFF", f"lead handed to {settings.display_name(to)}", "", workflow=workflow)
     raise Refused("OP=take|give")
 
 
-def status(state, agent, owner):
-    lines = [f"RULES.md v{st.rules_version()}; lead {state['lead'] or 'none'}; build slot {state['slot'] or 'free'}"]
-    for name in settings.AGENTS:
+def status(state, agent, owner, workflow=None):
+    host_slot = st.host_slot_read()
+    slot_desc = "free"
+    if host_slot.get("holder"):
+        slot_desc = f"{host_slot['holder']} ({host_slot.get('board') or settings.BOARD})"
+    lines = [f"board {settings.BOARD}; RULES.md v{st.rules_version()}; lead {state['lead'] or 'none'}; build slot {slot_desc}"]
+    extras = sorted(
+        (set(state["agents"]) | set(state["claims"].values()) | set(state["pending_commits"]) | set(state["acks"]))
+        - set(settings.PLATFORMS)
+    )
+    for name in [*settings.PLATFORMS, *extras]:
         info = state["agents"].get(name, {})
         seen = info.get("last_seen")
         age = f"{int((st.now() - seen) / 60)} min ago" if seen else "never"
@@ -234,14 +262,15 @@ def status(state, agent, owner):
                 activity = "ended (logged handoff)"
             else:
                 activity = "awaiting handoff (heartbeat stale or process gone)"
-        lines.append(f"  {name}: {activity}, seen {age}, "
+        wf = info.get("workflow", settings.DEFAULT_WORKFLOW)
+        lines.append(f"  {name} [{wf}]: {activity}, seen {age}, "
                      f"ack v{state['acks'].get(name, 0)}, unannounced commits {state['pending_commits'].get(name) or 'none'}")
     for path, holder in sorted(state["claims"].items()):
         lines.append(f"  claim {holder}: {st.short(path)}")
     return "\n".join(lines)
 
 
-def verify(state, agent, owner):
+def verify(state, agent, owner, workflow=None):
     if env("ACCEPT") == "1":
         if state["lead"] != agent and not owner:
             raise Refused("only the lead accepts a changed log")
@@ -254,7 +283,7 @@ def verify(state, agent, owner):
                     state["log_hashes"][name] = digest
                     accepted.append(name)
         if accepted:
-            st.append(state, agent, "STATUS", "accepted changed logs", ", ".join(accepted) + ".")
+            st.append(state, agent, "STATUS", "accepted changed logs", ", ".join(accepted) + ".", workflow=workflow)
         return "accepted: " + (", ".join(accepted) or "nothing changed")
     problems = []
     for name, digest in state.get("log_hashes", {}).items():
@@ -266,7 +295,7 @@ def verify(state, agent, owner):
     return "logs match the CLI's record" if not problems else "TAMPERED: " + "; ".join(problems)
 
 
-def trace(state, agent, owner):
+def trace(state, agent, owner, workflow=None):
     """OP=on|off: the hooks record event, tool and input field names (never values) in .state/trace.log."""
     if state["lead"] != agent and not owner:
         raise Refused("only the lead turns hook tracing on or off")
@@ -289,25 +318,40 @@ def main():
         print(__doc__.strip())
         return 0
     agent, action = env("AGENT"), env("ACTION", "status")
+    board_name = env("BOARD") or None
+    workflow = env("WORKFLOW") or None
     # OWNER is Stan's: it counts only in a terminal that no agent runs.
     agent_shell = any(os.environ.get(k) for k in ("COLLAB_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"))
     owner = env("OWNER") == "1" and not agent_shell
     if action in ("post", "ack"):
         read_body()
-    if agent not in settings.AGENTS:
-        print(f"AGENT= one of {', '.join(settings.AGENTS)}", file=sys.stderr)
+    if not settings.valid_agent(agent):
+        print("AGENT= must be <claude|codex|antigravity>[-<tag>]", file=sys.stderr)
+        return 2
+    if workflow is not None and not settings.valid_workflow(workflow):
+        print(f"WORKFLOW= must match {settings.WORKFLOW_RE.pattern}", file=sys.stderr)
         return 2
     if action not in ACTIONS:
         print(__doc__, file=sys.stderr)
         return 2
     try:
+        board = settings.resolve_board(explicit=board_name, cwd=os.getcwd())
+    except ValueError as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 1
+    settings.select_board(board)
+    try:
         with st.locked() as state:
-            session = env("CODEX_THREAD_ID") if agent == "codex" else None
+            platform = settings.platform_of(agent)
+            session = env("CODEX_THREAD_ID") if platform == "codex" else None
             info = state["agents"].get(agent, {})
             explicit_start = action == "start" or (action == "lead" and env("OP") == "take")
             if not explicit_start and info.get("status") != "ended":
-                st.heartbeat(state, agent, session)
-            result = ACTIONS[action](state, agent, owner)
+                if action != "status":
+                    st.heartbeat(state, agent, session=session, workflow=workflow)
+                elif workflow is not None and info:
+                    info["workflow"] = workflow
+            result = ACTIONS[action](state, agent, owner, workflow=workflow)
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1

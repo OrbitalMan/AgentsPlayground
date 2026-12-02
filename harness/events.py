@@ -58,7 +58,7 @@ def agent_pid():
 def touch(state, event, force=False):
     """Heartbeat, at most once a minute; announces a return after a sign-off (rule 1.7)."""
     info = state["agents"].get(event.agent, {})
-    if st.session_conflicts(info, event.session) or st.usage_paused(info):
+    if st.session_conflicts(info, event.session) or st.platform_usage_paused(state, event.agent):
         return
     if (not force and info.get("status") == "active" and (info.get("session") or not event.session)
             and time.time() - info.get("last_seen", 0) < 60):
@@ -113,7 +113,7 @@ def pre_tool(event):
                 reasons += policy.judge_shell(state, event.agent, event.shell, event.cwd, notes, in_scope=False)
             return Decision(deny=("Collab rules: " + " | ".join(dict.fromkeys(reasons))) if reasons else None)
         touch(state, event)
-        if st.usage_paused(state["agents"].get(event.agent, {})):
+        if st.platform_usage_paused(state, event.agent):
             notes.append(usage.NOTICE)
         version = st.rules_version()
         if state["acks"].get(event.agent, 0) < version:
@@ -154,9 +154,8 @@ def post_tool(event):
 
 
 def usage_context(event):
-    if event.agent == "codex" and in_scope(event):
-        info = st.read()["agents"].get(event.agent, {})
-        if st.usage_paused(info):
+    if settings.platform_of(event.agent) == "codex" and in_scope(event):
+        if st.platform_usage_paused(st.read(), event.agent):
             return Decision(context=usage.NOTICE)
     return Decision()
 
@@ -177,14 +176,13 @@ def stop(event):
         version = st.rules_version()
         if state["acks"].get(event.agent, 0) < version:
             reasons.append(f"Acknowledge RULES.md v{version} (rule 6): AGENT={event.agent} ACTION=ack {CLI}")
-        info = state["agents"].get(event.agent, {})
-        others = [] if st.usage_paused(info) else st.awaiting_handoff(state, event.agent)
+        others = [] if st.platform_usage_paused(state, event.agent) else st.awaiting_handoff(state, event.agent)
         if others and not watching(event):
             reasons.append(
-                f"Awaiting handoff from {', '.join(settings.AGENTS[o] for o in others)}: keep a collab watcher running "
+                f"Awaiting handoff from {', '.join(settings.display_name(o) for o in others)}: keep a collab watcher running "
                 f"in the background (rule 1.5) and rerun it after each wake: OWN={event.agent}- "
                 f"AGENT={event.agent} bash {settings.WATCHER}")
-        elif others and event.agent == "codex":
+        elif others and settings.platform_of(event.agent) == "codex":
             reasons.append("Await the running collaboration watcher's result in this turn. "
                            "An unattended shell process cannot deliver a new assignment by itself.")
     return Decision(block=" ".join(reasons) or None)
@@ -197,7 +195,7 @@ def watching(event):
 def session_start(event):
     with st.locked() as state:
         touch(state, event, force=True)
-        state["seen"][event.agent] = log_sizes(event.agent)
+        state["seen"][event.agent] = log_sizes(event.agent, st.agent_workflow(state, event.agent))
         text = summary(state, event.agent)
     return Decision(context=text)
 
@@ -226,8 +224,9 @@ def prompt(event):
     with st.locked() as state:
         touch(state, event)
         seen = state["seen"].setdefault(event.agent, {})
+        wf = st.agent_workflow(state, event.agent)
         fresh = []
-        for path, size in log_sizes(event.agent).items():
+        for path, size in log_sizes(event.agent, wf).items():
             old = seen.get(path, 0)
             if size > old:
                 with open(path, "rb") as handle:
@@ -236,10 +235,10 @@ def prompt(event):
                 fresh += [line for line in added.splitlines() if line.startswith("### ")]
             seen[path] = size
         notes = []
-        if st.usage_paused(state["agents"].get(event.agent, {})):
+        if st.platform_usage_paused(state, event.agent):
             notes.append(usage.NOTICE)
         if fresh:
-            notes.append("New collab entries from other agents (read them in " + str(settings.COLLAB) + "):\n"
+            notes.append(f"New collab entries from other agents (read them in {settings.WORKFLOWS_DIR / wf}):\n"
                          + "\n".join(fresh[-12:]))
         version = st.rules_version()
         if state["acks"].get(event.agent, 0) < version:
@@ -247,10 +246,15 @@ def prompt(event):
     return Decision(context="\n".join(notes) or None)
 
 
-def log_sizes(agent):
+def log_sizes(agent, workflow=None):
+    wf = workflow or settings.DEFAULT_WORKFLOW
+    wf_dir = settings.WORKFLOWS_DIR / wf
     sizes = {}
-    for path in settings.COLLAB.glob("*-????-??-??.md"):
-        if not path.name.startswith(agent + "-"):
+    if not wf_dir.is_dir():
+        return sizes
+    for path in wf_dir.glob("*-????-??-??.md"):
+        match = st.LOG_NAME.match(path.name)
+        if match and match.group("agent") != agent:
             sizes[str(path)] = path.stat().st_size
     return sizes
 
@@ -258,28 +262,34 @@ def log_sizes(agent):
 def summary(state, agent):
     version = st.rules_version()
     ack = state["acks"].get(agent, 0)
-    lines = [f"Collab harness active. You are {settings.AGENTS[agent]} ({st.role(state, agent)}). "
+    wf = st.agent_workflow(state, agent)
+    host_slot = st.host_slot_read()
+    slot_desc = f"{host_slot['holder']} ({host_slot['board']})" if host_slot.get("holder") else "free"
+    lines = [f"Collab harness active on board {settings.BOARD} (workflow={wf}). "
+             f"You are {settings.display_name(agent)} ({st.role(state, agent)}). "
              f"RULES.md: v{version} at {settings.RULES}; you acknowledged v{ack}"
              + ("" if ack >= version else f" — NOT CURRENT: read it, then AGENT={agent} ACTION=ack {CLI}") + "."]
     lines.append(f"Lead: {state['lead'] or 'none (take it: AGENT=' + agent + ' ACTION=lead OP=take)'}. "
-                 f"Build slot: {state['slot'] or 'free'}.")
+                 f"Build slot: {slot_desc}.")
     people = []
-    for other in settings.AGENTS:
-        info = state["agents"].get(other)
+    for other, info in sorted(state["agents"].items()):
         if other == agent or not info:
             continue
         status = "active" if st.alive(state, other) else ("ended" if info.get("status") == "ended" else "gone")
-        people.append(f"{other} {status}")
+        people.append(f"{other}[{st.agent_workflow(state, other)}] {status}")
     lines.append("Others: " + (", ".join(people) or "none seen yet") + ".")
     mine = [st.short(p) for p, a in state["claims"].items() if a == agent]
     lines.append("Your claimed files: " + (", ".join(mine[:20]) or "none") + ".")
-    lines.append(f"Collab CLI (settings in env, body on stdin): AGENT={agent} ACTION=status|post|ack|slot|claim|"
+    lines.append(f"Collab CLI (settings in env, body on stdin): AGENT={agent} ACTION=status|start|post|ack|slot|claim|"
                  f"release|lead|verify {CLI}. Post: KIND=CLAIM|STATUS|FINDINGS|DONE|COMMIT|HANDOFF|QUESTION "
                  f"SUBJECT='...' (COMMIT needs HASH=, session end: KIND=HANDOFF END=1).")
     recent = []
-    for path in sorted(settings.COLLAB.glob("*-????-??-??.md"))[-4:]:
-        if not path.name.startswith(agent + "-"):
-            recent += [l for l in path.read_text(errors="replace").splitlines() if l.startswith("### ")][-3:]
+    wf_dir = settings.WORKFLOWS_DIR / wf
+    if wf_dir.is_dir():
+        for path in sorted(wf_dir.glob("*-????-??-??.md"))[-4:]:
+            match = st.LOG_NAME.match(path.name)
+            if match and match.group("agent") != agent:
+                recent += [l for l in path.read_text(errors="replace").splitlines() if l.startswith("### ")][-3:]
     if recent:
         lines.append("Latest entries by others:\n" + "\n".join(recent[-6:]))
     return "\n".join(lines)

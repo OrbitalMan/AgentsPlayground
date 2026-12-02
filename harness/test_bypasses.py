@@ -213,6 +213,13 @@ def seed():
         for name in (os.listdir(folder) if os.path.isdir(folder) else []):
             if os.path.isfile(os.path.join(folder, name)):
                 os.remove(os.path.join(folder, name))
+    for wf_dir in settings.WORKFLOWS_DIR.glob("*") if settings.WORKFLOWS_DIR.is_dir() else []:
+        if wf_dir.is_dir():
+            for child in wf_dir.rglob("*"):
+                if child.is_file():
+                    child.unlink()
+    for path in (settings.HOST_DIR / "slot.json", settings.HOST_DIR / "slot.bak"):
+        path.unlink(missing_ok=True)
     with open(os.path.join(TMP, "RULES.md"), "w") as rules:
         rules.write("Version: 4\n")
     with st.locked() as state:

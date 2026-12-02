@@ -40,6 +40,13 @@ def reset(lead="claude", version=4, acks=None, alive=("claude", "codex")):
     if os.path.isdir(os.path.join(TMP, ".state")):
         for name in os.listdir(os.path.join(TMP, ".state")):
             os.remove(os.path.join(TMP, ".state", name))
+    for wf_dir in settings.WORKFLOWS_DIR.glob("*") if settings.WORKFLOWS_DIR.is_dir() else []:
+        if wf_dir.is_dir():
+            for child in wf_dir.rglob("*"):
+                if child.is_file():
+                    child.unlink()
+    for path in (settings.HOST_DIR / "slot.json", settings.HOST_DIR / "slot.bak"):
+        path.unlink(missing_ok=True)
     with open(os.path.join(TMP, "RULES.md"), "w") as rules:
         rules.write(f"# Rules\n\nVersion: {version} (test)\n")
     with st.locked() as state:
@@ -48,7 +55,18 @@ def reset(lead="claude", version=4, acks=None, alive=("claude", "codex")):
         state["lead"] = lead
         state["acks"] = dict(acks or {a: version for a in settings.AGENTS})
         for agent in alive:
-            state["agents"][agent] = {"status": "active", "last_seen": int(time.time())}
+            state["agents"][agent] = {
+                "status": "active",
+                "last_seen": int(time.time()),
+                "platform": settings.platform_of(agent),
+                "workflow": settings.DEFAULT_WORKFLOW,
+            }
+
+
+def set_host_slot(holder, board=None):
+    with st.host_slot_locked() as slot:
+        slot["board"] = (board or settings.BOARD) if holder else None
+        slot["holder"] = holder
 
 
 def pre(agent="claude", command=None, paths=(), cwd=REPO):
@@ -74,7 +92,7 @@ class CliLiveness(unittest.TestCase):
         state = st.read()
         self.assertTrue(st.alive(state, "antigravity"))
         self.assertIsNone(state["lead"])
-        self.assertIsNone(state["slot"])
+        self.assertIsNone(st.host_slot_read()["holder"])
 
     def test_lead_take_reopens_session_and_protects_active_lead(self):
         result = self.cli("antigravity", "lead", OP="take")
@@ -87,7 +105,7 @@ class CliLiveness(unittest.TestCase):
         state = st.read()
         self.assertTrue(st.alive(state, "antigravity"))
         self.assertEqual(state["lead"], "antigravity")
-        self.assertEqual(state["slot"], "antigravity")
+        self.assertEqual(st.host_slot_read()["holder"], "antigravity")
 
     def test_cannot_reopen_before_usage_reset(self):
         with st.locked() as state:
@@ -120,8 +138,8 @@ class Usage(unittest.TestCase):
         with st.locked() as state:
             state["agents"]["claude"]["session"] = "claude-session"
             state["agents"]["codex"]["session"] = "codex-session"
-            state["slot"] = "claude"
             state["claims"]["plan.json"] = "claude"
+        set_host_slot("claude")
 
     def test_claude_status_line_handoff_and_reset(self):
         data = {"session_id": "claude-session", "cwd": REPO, "rate_limits": self.values}
@@ -131,7 +149,7 @@ class Usage(unittest.TestCase):
             self.assertIn("5h 95%", result.stdout)
         state = st.read()
         self.assertEqual(state["lead"], "codex")
-        self.assertIsNone(state["slot"])
+        self.assertIsNone(st.host_slot_read()["holder"])
         self.assertEqual(state["claims"]["plan.json"], "codex")
         self.assertEqual(state["agents"]["claude"]["status"], "ended")
         self.assertEqual(st.log_path("claude").read_text().count(": HANDOFF "), 1)
@@ -158,7 +176,7 @@ class Usage(unittest.TestCase):
         transcript.write_text(line(95))
         self.assertIn(usage.NOTICE, events.decide(event).context)
         self.assertEqual(st.read()["agents"]["codex"]["status"], "ended")
-        self.assertEqual(st.read()["slot"], "claude")
+        self.assertEqual(st.host_slot_read()["holder"], "claude")
 
     def test_no_peer_keeps_claims_and_frees_lead(self):
         with st.locked() as state:
@@ -167,7 +185,7 @@ class Usage(unittest.TestCase):
         self.assertTrue(usage.handoff("claude", "claude-session", self.values))
         state = st.read()
         self.assertIsNone(state["lead"])
-        self.assertIsNone(state["slot"])
+        self.assertIsNone(st.host_slot_read()["holder"])
         self.assertEqual(state["claims"]["plan.json"], "claude")
 
     def test_installer_leaves_existing_claude_status_line(self):
@@ -182,7 +200,7 @@ class Usage(unittest.TestCase):
         result = subprocess.run([sys.executable, str(settings.HARNESS / "collab.py")],
                                 env={**os.environ, "AGENT": "claude", "ACTION": "status"},
                                 text=True, capture_output=True, check=True)
-        self.assertIn("claude: ended", result.stdout)
+        self.assertIn("claude [default]: ended", result.stdout)
         self.assertEqual(st.read()["agents"]["claude"]["status"], "ended")
 
     def test_departed_peer_handoff_survives_old_cli_heartbeat(self):
@@ -285,13 +303,15 @@ class Files(unittest.TestCase):
         self.assertIn("claimed by codex", pre("claude", paths=[os.path.join(folder, "a.py")]))
 
     def test_collab_folder(self):
-        self.assertIn("appended only by the CLI", pre("claude", paths=[os.path.join(TMP, "claude-2026-11-29.md")]))
-        self.assertIn("appended only by the CLI", pre("codex", command=f"echo x >> {TMP}/codex-2026-11-29.md"))
+        self.assertIn("appended only by the CLI", pre("claude", paths=[os.path.join(TMP, "workflows", "default", "claude-2026-11-29.md")]))
+        self.assertIn("appended only by the CLI", pre("codex", command=f"echo x >> {TMP}/workflows/default/codex-2026-11-29.md"))
         self.assertIn("only the lead", pre("codex", paths=[os.path.join(TMP, "RULES.md")]))
         self.assertIsNone(pre("claude", paths=[os.path.join(TMP, "RULES.md")]))
         self.assertIn("CLI", pre("claude", paths=[os.path.join(TMP, ".state", "state.json")]))
+        self.assertIsNone(pre("codex", paths=[os.path.join(TMP, "workflows", "default", "artifacts", "codex", "evidence.log")]))
         self.assertIsNone(pre("codex", paths=[os.path.join(TMP, "codex-evidence.log")]))
         self.assertIsNotNone(pre("codex", paths=[os.path.join(TMP, "claude-evidence.log")]))
+        self.assertIsNotNone(pre("claude", paths=[os.path.join(TMP, "claude-docs-evidence.log")]))
 
     def test_harness_and_game_files(self):
         self.assertIn("harness", pre("codex", paths=[os.path.join(HERE, "policy.py")]))
@@ -308,15 +328,13 @@ class Slot(unittest.TestCase):
 
     def test_lead_takes_a_free_slot_and_helpers_ask(self):
         self.assertIsNone(pre("claude", "cargo test -p hl2-ui"))
-        self.assertEqual(st.read()["slot"], "claude")
+        self.assertEqual(st.host_slot_read()["holder"], "claude")
         self.assertIn("held by claude", pre("codex", "cargo build"))
-        with st.locked() as state:
-            state["slot"] = None
+        set_host_slot(None)
         self.assertIn("only the lead", pre("codex", "cd hl2-rs && cargo check"))
 
     def test_scripts_that_build_are_gated(self):
-        with st.locked() as state:
-            state["slot"] = "claude"
+        set_host_slot("claude")
         for command in ["bash ../AgentsPlayground/misc_scripts/validate.sh", "./launch-bevy.sh",
                         "python3 scripts/checks/replays.py", "NO_BUILD=1 bash scripts/checks/validate.sh",
                         "sh -c 'cargo fmt'"]:
@@ -372,11 +390,10 @@ class Misc(unittest.TestCase):
             fake.wait()
 
     def test_session_end_posts_handoff_and_releases(self):
-        with st.locked() as state:
-            state["slot"] = "claude"
+        set_host_slot("claude")
         events.decide(events.Event(agent="claude", kind="SessionEnd", cwd=REPO, reason="other"))
         snapshot = st.read()
-        self.assertIsNone(snapshot["slot"])
+        self.assertIsNone(st.host_slot_read()["holder"])
         self.assertIsNone(snapshot["lead"])
         self.assertEqual(snapshot["agents"]["claude"]["status"], "ended")
         self.assertEqual(st.last_entry_kind("claude")[0], "HANDOFF")
@@ -458,14 +475,14 @@ class Adapters(unittest.TestCase):
         self.assertIsNone(out[1])
 
     def test_session_end_survives_an_unavailable_lock(self):
+        set_host_slot("codex")
         with st.locked() as state:
-            state["slot"] = "codex"
             state["agents"]["codex"]["session"] = "current"
         with mock.patch.object(st, "locked", side_effect=TimeoutError):
             events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="current"))
-        self.assertEqual(st.read()["slot"], "codex")
+        self.assertEqual(st.host_slot_read()["holder"], "codex")
         with st.locked() as state:
-            self.assertIsNone(state["slot"])
+            self.assertIsNone(st.host_slot_read()["holder"])
             self.assertEqual(state["agents"]["codex"]["status"], "ended")
         self.assertEqual(st.last_entry_kind("codex")[0], "HANDOFF")
         self.assertFalse(list(settings.STATE_DIR.glob("session-end-*.pending")))
@@ -473,23 +490,24 @@ class Adapters(unittest.TestCase):
     def test_late_session_end_does_not_end_a_newer_session(self):
         with st.locked() as state:
             state["agents"]["codex"]["session"] = "new"
-            state["slot"] = "codex"
+        set_host_slot("codex")
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="old"))
-        self.assertEqual(st.read()["slot"], "codex")
+        self.assertEqual(st.host_slot_read()["holder"], "codex")
         self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
 
     def test_second_codex_session_cannot_release_desktop_lead(self):
         with st.locked() as state:
-            state["lead"] = state["slot"] = "codex"
+            state["lead"] = "codex"
             state["agents"]["codex"]["session"] = "desktop"
+        set_host_slot("codex")
         events.decide(events.Event(agent="codex", kind="SessionStart", cwd=REPO, session="cli"))
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="cli"))
         snapshot = st.read()
-        self.assertEqual((snapshot["lead"], snapshot["slot"]), ("codex", "codex"))
+        self.assertEqual((snapshot["lead"], st.host_slot_read()["holder"]), ("codex", "codex"))
         self.assertEqual(snapshot["agents"]["codex"]["session"], "desktop")
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO, session="desktop"))
         snapshot = st.read()
-        self.assertEqual((snapshot["lead"], snapshot["slot"]), (None, None))
+        self.assertEqual((snapshot["lead"], st.host_slot_read()["holder"]), (None, None))
 
     def test_unregistered_session_end_does_not_release_lead(self):
         events.decide(events.Event(agent="claude", kind="SessionEnd", cwd=REPO, session="unregistered"))
@@ -511,11 +529,11 @@ class Adapters(unittest.TestCase):
     def test_session_end_releases_workspace_session_after_cwd_change(self):
         with st.locked() as state:
             state["agents"]["codex"]["session"] = "workspace"
-            state["slot"] = "codex"
+        set_host_slot("codex")
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd="/tmp", session="unrelated"))
-        self.assertEqual(st.read()["slot"], "codex")
+        self.assertEqual(st.host_slot_read()["holder"], "codex")
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd="/tmp", session="workspace"))
-        self.assertIsNone(st.read()["slot"])
+        self.assertIsNone(st.host_slot_read()["holder"])
 
 
 class Installer(unittest.TestCase):
@@ -581,6 +599,86 @@ class Installer(unittest.TestCase):
                     result = subprocess.run([str(path), "remote"], input="ref\n", text=True,
                                             env={**os.environ, "FIXTURE_EXIT": str(code)}, capture_output=True)
                     self.assertEqual((result.returncode, result.stdout), (code, stdout))
+
+
+class MultiParticipants(unittest.TestCase):
+    def setUp(self):
+        reset(lead="claude", alive=())
+
+    def cli(self, agent, action, stdin_text="", **options):
+        env = {**os.environ, "AGENT": agent, "ACTION": action, "OWNER": "0",
+               "CODEX_THREAD_ID": "", **options}
+        return subprocess.run([sys.executable, str(settings.CLI)], env=env,
+                              input=stdin_text, text=True, capture_output=True)
+
+    def test_six_concurrent_chats_independent_logs_claims_and_headers(self):
+        participants = [
+            ("antigravity", "physics"),
+            ("antigravity-docs", "docs"),
+            ("codex", "physics"),
+            ("claude", "ui"),
+            ("claude-audio", "audio"),
+            ("claude-tests", "tests"),
+        ]
+        for agent, wf in participants:
+            self.assertEqual(self.cli(agent, "ack", WORKFLOW=wf).returncode, 0)
+            res = self.cli(agent, "start", WORKFLOW=wf)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        # Lead assigns disjoint files across sibling participants on the same platform.
+        f1 = os.path.join(REPO, "crates", "a.rs")
+        f2 = os.path.join(REPO, "crates", "b.rs")
+        self.assertEqual(self.cli("claude", "claim", PATHS=f1, TO="antigravity-docs").returncode, 0)
+        self.assertEqual(self.cli("claude", "claim", PATHS=f2, TO="claude-audio").returncode, 0)
+        self.assertIsNone(pre("antigravity-docs", paths=[f1]))
+        self.assertIn("claimed by antigravity-docs", pre("antigravity", paths=[f1]))
+        self.assertIsNone(pre("claude-audio", paths=[f2]))
+        self.assertIn("claimed by claude-audio", pre("claude-tests", paths=[f2]))
+        # Sibling helper posts with its own header, never mislabeled (lead).
+        post = self.cli("claude-audio", "post", stdin_text="Audio work.",
+                        KIND="STATUS", SUBJECT="Progress", WORKFLOW="audio")
+        self.assertEqual(post.returncode, 0, post.stderr)
+        self.assertIn("Claude-audio (helper)", post.stdout)
+        log = st.log_path("claude-audio", workflow="audio")
+        self.assertTrue(log.is_file())
+        self.assertIn("Claude-audio (helper)", log.read_text())
+        # Ending one sibling leaves the others active.
+        end = self.cli("claude-audio", "post", stdin_text="", KIND="HANDOFF", END="1", SUBJECT="done")
+        self.assertEqual(end.returncode, 0, end.stderr)
+        state = st.read()
+        self.assertEqual(state["agents"]["claude-audio"]["status"], "ended")
+        self.assertEqual(state["agents"]["claude-tests"]["status"], "active")
+        self.assertEqual(state["lead"], "claude")
+
+    def test_workflow_switch_preserves_old_log_hashes_and_verify(self):
+        self.assertEqual(self.cli("antigravity-docs", "ack", WORKFLOW="alpha").returncode, 0)
+        self.assertEqual(self.cli("antigravity-docs", "start", WORKFLOW="alpha").returncode, 0)
+        self.assertEqual(self.cli("antigravity-docs", "post", stdin_text="Note 1",
+                                  KIND="STATUS", SUBJECT="alpha work").returncode, 0)
+        old_log = st.log_path("antigravity-docs", workflow="alpha")
+        self.assertEqual(self.cli("antigravity-docs", "start", WORKFLOW="beta").returncode, 0)
+        self.assertEqual(self.cli("antigravity-docs", "post", stdin_text="Note 2",
+                                  KIND="STATUS", SUBJECT="beta work").returncode, 0)
+        self.assertIn("match", self.cli("antigravity-docs", "verify").stdout)
+        with old_log.open("a", encoding="utf-8") as handle:
+            handle.write("tampered\n")
+        out = self.cli("antigravity-docs", "verify").stdout
+        self.assertIn("TAMPERED", out)
+        self.assertIn("workflows/alpha/", out)
+
+    def test_never_recycles_id_with_claims_pending_commits_or_slot(self):
+        with st.locked() as state:
+            state["agents"]["claude"] = {"status": "ended", "workflow": "default"}
+            state["claims"][st.norm(os.path.join(REPO, "crates", "held.rs"))] = "claude"
+            state["agents"]["claude-2"] = {"status": "ended", "workflow": "default"}
+            state["pending_commits"]["claude-2"] = ["deadbeef00"]
+            chosen = st.resolve_session_agent(state, "claude", "sess-3", allocate=True)
+        self.assertEqual(chosen, "claude-3")
+        with st.locked() as state:
+            state["agents"]["claude-3"] = {"status": "ended", "workflow": "default"}
+        set_host_slot("claude-3")
+        with st.locked() as state:
+            chosen2 = st.resolve_session_agent(state, "claude", "sess-4", allocate=True)
+        self.assertEqual(chosen2, "claude-4")
 
 
 if __name__ == "__main__":

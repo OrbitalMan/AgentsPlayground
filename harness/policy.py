@@ -62,7 +62,7 @@ def protected(path):
         return "read-only"
     if is_harness(path):
         return "harness"
-    if under(path, settings.COLLAB):
+    if under(path, settings.COLLAB_ROOT) or under(path, settings.COLLAB):
         return "collab"
     return None
 
@@ -103,18 +103,36 @@ def check_write(state, agent, path, auto=True):
             f"lead to assign it: AGENT={state['lead']} ACTION=claim TO={agent} PATHS={short(path)} {CLI}")
 
 
+def _owned_collab_artifact(rel, agent):
+    parts = rel.split("/")
+    if len(parts) >= 4 and parts[0] == "workflows" and settings.valid_workflow(parts[1]) and parts[2] == "artifacts":
+        if parts[3] == agent:
+            return True
+    name = parts[-1] if (len(parts) == 3 and parts[0] == "workflows" and settings.valid_workflow(parts[1])) else rel
+    if "/" not in name and name.startswith(agent + "-"):
+        # Allow `<agent>-evidence.log`, but block `<platform>-<tag>-...` belonging to a sibling.
+        if settings.platform_of(agent) == agent:
+            rest = name[len(agent) + 1:]
+            if re.match(r"^[a-z0-9]{1,20}-", rest):
+                return False
+        return True
+    return False
+
+
 def check_collab_write(state, agent, path):
+    if not under(path, settings.COLLAB):
+        return f"cannot write outside the active board's collab directory ({short(path)})"
     if canon(path) == canon(settings.RULES):
         return None if state["lead"] == agent else f"only the lead ({lead_name(state)}) edits RULES.md (rule 2.1)"
-    rel = os.path.relpath(canon(path), canon(settings.COLLAB))
+    rel = os.path.relpath(canon(path), canon(settings.COLLAB)).replace(os.sep, "/")
     if rel.startswith(".state") or rel == ".":
         return f"the collab state changes only through the CLI: AGENT={agent} ACTION=status {CLI}"
-    if st.LOG_NAME.match(rel):
+    if st.LOG_NAME.match(os.path.basename(rel)):
         return (f"collab logs are appended only by the CLI (rule 2.1): AGENT={agent} ACTION=post "
                 f"KIND=STATUS SUBJECT='...' {CLI} <<'EOF' (body) EOF")
-    if rel.startswith(agent + "-") and "/" not in rel:
+    if _owned_collab_artifact(rel, agent):
         return None
-    return f"your files in the collab folder start with '{agent}-' (rule 2.1); {rel} is not yours"
+    return f"your artifacts in the collab folder live under workflows/<wf>/artifacts/{agent}/ or start with '{agent}-' (rule 2.1); {rel} is not yours"
 
 
 # Shell ----------------------------------------------------------------------------------------
@@ -445,7 +463,7 @@ def copy_targets(ctx, seg, prog, args):
 
 def covered(ctx, folder):
     """Protected paths and other agents' claims inside `folder` (deleting or moving the folder writes them)."""
-    roots = [settings.COLLAB, settings.HARNESS, settings.CONFIG, settings.HOOK_BACKUPS] + \
+    roots = [settings.COLLAB_ROOT, settings.COLLAB, settings.HARNESS, settings.CONFIG, settings.HOOK_BACKUPS] + \
         list(settings.READ_ONLY) + [settings.REPO / ".git" / "hooks"]
     hits = [str(r) for r in roots if under(r, folder) and canon(r) != canon(folder)]
     hits += [c for c, holder in ctx.state["claims"].items() if holder != ctx.agent and under(c, folder) and canon(c) != canon(folder)]
@@ -1092,22 +1110,25 @@ def judge_slot(ctx, gated, segments):
     replay = any("replays" in " ".join(s.argv) or "replays" in (script_of(s) or "") for s in segments)
     if replay and replay_running():
         return ["a replay suite is already running; never run two at once (rule 3.2)"]
-    holder = state["slot"]
-    if holder == agent:
-        return []
-    if holder and st.alive(state, holder):
-        return [f"the build slot is held by {holder} (rule 3.2); wait for its 'build released'"]
-    if state["lead"] == agent:
-        state["slot"] = agent
-        stale = f" {holder} held it but is gone." if holder else ""
-        try:
-            st.append(state, agent, "CLAIM", "build slot (automatic)",
-                      f"Taken by the collab hook for: `{ctx.command.strip()[:160]}`.{stale} Release it with "
-                      f"`AGENT={agent} ACTION=slot OP=release`.")
-        except st.Refused:
-            pass
-        ctx.notes.append("You now hold the build slot (posted automatically); release it when done.")
-        return []
+    with st.host_slot_locked() as host_slot:
+        holder_board, holder = host_slot.get("board"), host_slot.get("holder")
+        if holder_board == settings.BOARD and holder == agent:
+            return []
+        if holder and st.slot_holder_alive(state, host_slot):
+            where = "" if holder_board == settings.BOARD else f" on {holder_board}"
+            return [f"the build slot is held by {holder}{where} (rule 3.2); wait for its 'build released'"]
+        if state["lead"] == agent:
+            host_slot["board"] = settings.BOARD
+            host_slot["holder"] = agent
+            stale = f" {holder} ({holder_board}) held it but is gone." if holder else ""
+            try:
+                st.append(state, agent, "CLAIM", "build slot (automatic)",
+                          f"Taken by the collab hook for: `{ctx.command.strip()[:160]}`.{stale} Release it with "
+                          f"`AGENT={agent} ACTION=slot OP=release`.")
+            except st.Refused:
+                pass
+            ctx.notes.append("You now hold the build slot (posted automatically); release it when done.")
+            return []
     if state["lead"] is None:
         return [f"there is no lead; take it first (AGENT={agent} ACTION=lead OP=take {CLI}), then the slot is yours"]
     return [f"{', '.join(gated)} needs the build slot, which only the lead ({state['lead']}) hands out "

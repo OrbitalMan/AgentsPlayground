@@ -18,7 +18,7 @@ NOTICE = ("Collab usage handoff is recorded. Post a status note describing any u
 def limits(agent, values, now):
     if not isinstance(values, dict):
         return []
-    if agent == "claude":
+    if settings.platform_of(agent) == "claude":
         windows, percent = {"five_hour": "five-hour", "seven_day": "seven-day"}, "used_percentage"
     elif values.get("limit_id") in (None, "codex"):
         windows, percent = {"primary": "five-hour", "secondary": "seven-day"}, "used_percent"
@@ -73,15 +73,19 @@ def handoff(agent, session, values):
         info = state["agents"].get(agent, {})
         if info.get("session") != session:
             return False
-        if st.usage_paused(info):
+        if st.platform_usage_paused(state, agent):
             return True
         if info.get("status") != "active":
             return False
-        peers = [other for other in settings.AGENTS if other != agent and st.alive(state, other)]
+        platform = settings.platform_of(agent)
+        peers = [other for other in state["agents"]
+                 if settings.platform_of(other) != platform and st.alive(state, other)]
         recipient = max(peers, key=lambda peer: state["agents"][peer].get("last_seen", 0), default=None)
         deadline = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(reset))
         reason = f"{window} usage at {used:g}%, resets {deadline}"
-        st.automatic_end(state, agent, reason, recipient=recipient)
+        for participant, pinfo in list(state["agents"].items()):
+            if settings.platform_of(participant) == platform and pinfo.get("status") == "active":
+                st.automatic_end(state, participant, reason, recipient=recipient)
         info["usage_handoff"] = {"window": window, "resets_at": reset}
         return True
 

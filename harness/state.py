@@ -1,11 +1,11 @@
-"""The collab state file (lead, build slot, claims, acknowledgements, liveness) and the log writer.
+"""Per-board collab state (lead, claims, participants, sessions, acks, log hashes) and host build slot.
 
-Every change goes through `locked()`, which holds an exclusive lock on the state for the whole
-read-modify-write, so the CLI, the hooks and the git hooks of several agents never interleave.
+Lock ordering invariant: acquire a board lock (`locked()`) BEFORE the host lock (`host_slot_locked()`).
+Never acquire a board lock while holding the host lock.
 """
 import contextlib
-import hashlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -16,8 +16,8 @@ from pathlib import Path
 
 import settings
 
-LOG_NAME = re.compile(r"^(?P<agent>[a-z]+)-\d{4}-\d{2}-\d{2}\.md$")
-HEADER = re.compile(r"^### \d{2}:\d{2} \S+ — (?P<name>\w+) \((?P<role>lead|helper)\): (?P<kind>[A-Z]+)\b")
+LOG_NAME = re.compile(r"^(?P<agent>(?:claude|codex|antigravity)(?:-[a-z0-9]{1,20})?)-\d{4}-\d{2}-\d{2}\.md$")
+HEADER = re.compile(r"^### \d{2}:\d{2} \S+ — (?P<name>[\w-]+) \((?P<role>lead|helper)\): (?P<kind>[A-Z]+)\b")
 
 
 class Refused(Exception):
@@ -25,8 +25,17 @@ class Refused(Exception):
 
 
 def empty():
-    return {"lead": settings.DEFAULT_LEAD, "slot": None, "claims": {}, "agents": {}, "acks": {},
-            "pending_commits": {}, "heads": {}, "seen": {}, "log_hashes": {}}
+    return {
+        "lead": settings.DEFAULT_LEAD,
+        "claims": {},
+        "agents": {},
+        "sessions": {},
+        "acks": {},
+        "pending_commits": {},
+        "heads": {},
+        "seen": {},
+        "log_hashes": {},
+    }
 
 
 class Corrupt(Exception):
@@ -86,6 +95,74 @@ def save_if_changed(path, before, state):
     os.replace(temporary, path)
 
 
+# Host-wide build slot -------------------------------------------------------------------------
+
+def empty_slot():
+    return {"board": None, "holder": None}
+
+
+def host_slot_read():
+    path = settings.HOST_DIR / "slot.json"
+    if not path.exists():
+        return empty_slot()
+    for candidate in (path, path.with_suffix(".bak")):
+        try:
+            data = json.loads(candidate.read_text())
+            if isinstance(data, dict):
+                return {"board": data.get("board"), "holder": data.get("holder")}
+        except (OSError, ValueError):
+            continue
+    return empty_slot()
+
+
+@contextlib.contextmanager
+def host_slot_locked(timeout=None):
+    settings.HOST_DIR.mkdir(parents=True, exist_ok=True)
+    path = settings.HOST_DIR / "slot.json"
+    with open(settings.HOST_DIR / "lock", "a") as lock:
+        deadline = time.monotonic() + (settings.LOCK_TIMEOUT if timeout is None else timeout)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("the host build slot is locked by another process")
+                time.sleep(0.02)
+        slot = host_slot_read()
+        before = json.dumps(slot, sort_keys=True)
+        yield slot
+        save_if_changed(path, before, slot)
+
+
+def slot_held_by(slot, board_name, agent):
+    return slot.get("board") == board_name and slot.get("holder") == agent
+
+
+def slot_holder_alive(state, slot):
+    board_name, holder = slot.get("board"), slot.get("holder")
+    if not board_name or not holder:
+        return False
+    if board_name == settings.BOARD:
+        return alive(state, holder)
+    board = settings.BOARDS.get(board_name)
+    if not board:
+        return False
+    with settings.board_scope(board):
+        return alive(read(), holder)
+
+
+def release_host_slot(board_name, agent):
+    with host_slot_locked() as slot:
+        if slot_held_by(slot, board_name, agent):
+            slot["board"] = None
+            slot["holder"] = None
+            return True
+    return False
+
+
+# Pending session ends -------------------------------------------------------------------------
+
 def queue_session_end(agent, session, reason):
     """Publish the sign-off before waiting for a lock. A later CLI or hook can finish it."""
     settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -100,6 +177,20 @@ def queue_session_end(agent, session, reason):
             pending.unlink(missing_ok=True)
 
 
+def pending_end_agents():
+    agents = set()
+    if not settings.STATE_DIR.is_dir():
+        return agents
+    for pending in settings.STATE_DIR.glob("session-end-*.pending"):
+        try:
+            event = json.loads(pending.read_text())
+            if isinstance(event, dict) and settings.valid_agent(event.get("agent")):
+                agents.add(event["agent"])
+        except (OSError, ValueError):
+            continue
+    return agents
+
+
 def reconcile_session_ends(state):
     processed = []
     for pending in settings.STATE_DIR.glob("session-end-*.pending"):
@@ -108,7 +199,7 @@ def reconcile_session_ends(state):
             agent, session, reason = (event[key] for key in ("agent", "session", "reason"))
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if agent not in settings.AGENTS:
+        if not settings.valid_agent(agent):
             continue
         info = state["agents"].get(agent, {})
         if info.get("status") == "active" and info.get("session", "") == session:
@@ -133,7 +224,16 @@ def now():
     return time.time()
 
 
-# Liveness -------------------------------------------------------------------------------------
+# Liveness and participant IDs -----------------------------------------------------------------
+
+def agent_workflow(state, agent, override=None):
+    if override is not None:
+        if not settings.valid_workflow(override):
+            raise Refused(f"WORKFLOW must match {settings.WORKFLOW_RE.pattern}")
+        return override
+    wf = (state.get("agents", {}).get(agent, {}) or {}).get("workflow")
+    return wf if settings.valid_workflow(wf) else settings.DEFAULT_WORKFLOW
+
 
 def alive(state, agent, at=None):
     info = state["agents"].get(agent)
@@ -152,19 +252,24 @@ def alive(state, agent, at=None):
 
 
 def awaiting_handoff(state, agent):
-    """A started peer remains part of standby until it explicitly signs off."""
-    return [other for other in settings.AGENTS if other != agent
-            and state["agents"].get(other, {}).get("status") == "active"
-            and not departed_after_signoff(state, other)]
+    """A started peer in the same workflow remains part of standby until it explicitly signs off."""
+    my_wf = agent_workflow(state, agent)
+    peers = []
+    for other, info in sorted(state["agents"].items()):
+        if other == agent or not settings.valid_agent(other):
+            continue
+        if info.get("status") == "active" and agent_workflow(state, other) == my_wf and not departed_after_signoff(state, other):
+            peers.append(other)
+    return peers
 
 
 def departed_after_signoff(state, agent):
     """Recover an explicit sign-off that a follow-up CLI heartbeat used to undo."""
     if alive(state, agent):
         return False
-    for path in sorted(settings.COLLAB.glob(f"{agent}-????-??-??.md"), reverse=True):
+    for path in sorted(settings.WORKFLOWS_DIR.glob(f"*/{agent}-????-??-??.md"), reverse=True):
         data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != state["log_hashes"].get(path.name):
+        if hashlib.sha256(data).hexdigest() != state["log_hashes"].get(rel_log_key(path)):
             return False
         for line in reversed(data.decode("utf-8", "replace").splitlines()):
             if not line.startswith("### ") or line.endswith(": STATUS handoff notes"):
@@ -184,15 +289,85 @@ def usage_paused(info):
     return info.get("usage_handoff", {}).get("resets_at", 0) > now()
 
 
-def heartbeat(state, agent, session=None):
+def platform_usage_paused(state, agent):
+    platform = settings.platform_of(agent)
+    for other, info in state["agents"].items():
+        if settings.platform_of(other) == platform and usage_paused(info):
+            return True
+    return False
+
+
+def id_busy(state, candidate, pending_ends=None):
+    info = state["agents"].get(candidate, {})
+    if info.get("status") == "active" or alive(state, candidate):
+        return True
+    if state.get("lead") == candidate:
+        return True
+    if candidate in state.get("claims", {}).values():
+        return True
+    if state.get("pending_commits", {}).get(candidate):
+        return True
+    if slot_held_by(host_slot_read(), settings.BOARD, candidate):
+        return True
+    if candidate in state.get("sessions", {}).values():
+        return True
+    if pending_ends is None:
+        pending_ends = pending_end_agents()
+    if candidate in pending_ends:
+        return True
+    return False
+
+
+def resolve_session_agent(state, platform, session, preferred=None, allocate=False):
+    sessions = state.setdefault("sessions", {})
+    skey = f"{platform}:{session}" if session else ""
+    if skey and skey in sessions:
+        bound = sessions[skey]
+        if preferred and preferred != bound:
+            raise Refused(f"session is already bound to {bound}")
+        return bound
+    if preferred:
+        if settings.platform_of(preferred) != platform:
+            raise Refused(f"{preferred} does not belong to platform {platform}")
+        info = state["agents"].get(preferred, {})
+        if session_conflicts(info, session) or (
+                skey and any(k != skey and v == preferred for k, v in sessions.items())):
+            raise Refused(f"another session is active for {preferred}")
+        if skey:
+            sessions[skey] = preferred
+        return preferred
+    if not allocate:
+        return platform
+    pending_ends = pending_end_agents()
+    candidate = platform
+    suffix = 2
+    while id_busy(state, candidate, pending_ends=pending_ends):
+        candidate = f"{platform}-{suffix}"
+        suffix += 1
+    if skey:
+        sessions[skey] = candidate
+    return candidate
+
+
+def heartbeat(state, agent, session=None, workflow=None):
     """Marks the agent alive. Returns True when it comes back after a sign-off (rule 1.7)."""
+    if not settings.valid_agent(agent):
+        raise Refused(f"unknown participant {agent!r}")
     info = state["agents"].setdefault(agent, {})
-    if session_conflicts(info, session) or usage_paused(info):
+    if session_conflicts(info, session) or platform_usage_paused(state, agent):
         return False
     was_away = info.get("status") == "ended"
     info["last_seen"] = int(now())
+    info["platform"] = settings.platform_of(agent)
+    if workflow is not None:
+        if not settings.valid_workflow(workflow):
+            raise Refused(f"WORKFLOW must match {settings.WORKFLOW_RE.pattern}")
+        info["workflow"] = workflow
+    else:
+        info.setdefault("workflow", settings.DEFAULT_WORKFLOW)
     if session:
         info["session"] = session
+        state.setdefault("sessions", {})[f"{info['platform']}:{session}"] = agent
     info["status"] = "active"
     return was_away
 
@@ -246,13 +421,21 @@ def release_claims(state, agent, paths=None):
 
 # Log entries ----------------------------------------------------------------------------------
 
-def log_path(agent):
-    return settings.COLLAB / f"{agent}-{time.strftime('%Y-%m-%d')}.md"
+def rel_log_key(path):
+    return Path(path).relative_to(settings.COLLAB).as_posix()
+
+
+def log_path(agent, workflow=None, state=None):
+    wf = agent_workflow(state or {}, agent, override=workflow)
+    return settings.WORKFLOWS_DIR / wf / f"{agent}-{time.strftime('%Y-%m-%d')}.md"
 
 
 def last_entry_kind(agent):
     """The kind and header of the agent's newest entry across its logs, or (None, None)."""
-    logs = sorted(settings.COLLAB.glob(f"{agent}-????-??-??.md"))
+    if not settings.WORKFLOWS_DIR.is_dir():
+        return None, None
+    logs = sorted(settings.WORKFLOWS_DIR.glob(f"*/{agent}-????-??-??.md"),
+                  key=lambda p: (p.name[-13:], p.as_posix()))
     for log in reversed(logs):
         headers = [line for line in log.read_text(errors="replace").splitlines() if line.startswith("### ")]
         if headers:
@@ -268,27 +451,28 @@ def check_text(text):
             raise Refused(f"entries never name '{term}' (workspace AGENTS.md, Legal)")
 
 
-def append(state, agent, kind, subject, body):
+def append(state, agent, kind, subject, body, workflow=None):
     """Writes one entry with a generated header (real local time, current role) to the agent's
-    own log for today. Callers hold the lock."""
+    workflow log for today. Callers hold the lock."""
     if kind not in settings.KINDS:
         raise Refused(f"unknown kind {kind!r}; use one of {', '.join(settings.KINDS)}")
     subject = " ".join(subject.split())
     if not subject:
         raise Refused("SUBJECT is required")
     check_text(subject + "\n" + body)
-    header = f"### {time.strftime('%H:%M %Z')} — {settings.AGENTS[agent]} ({role(state, agent)}): {kind} {subject}"
-    path = log_path(agent)
+    header = f"### {time.strftime('%H:%M %Z')} — {settings.display_name(agent)} ({role(state, agent)}): {kind} {subject}"
+    path = log_path(agent, workflow=workflow, state=state)
+    path.parent.mkdir(parents=True, exist_ok=True)
     lead = "\n" if path.exists() and path.stat().st_size else ""
     text = f"{lead}{header}\n" + (f"\n{body.strip()}\n" if body.strip() else "")
-    settings.COLLAB.mkdir(parents=True, exist_ok=True)
-    recorded = state.setdefault("log_hashes", {}).get(path.name)
+    key = rel_log_key(path)
+    recorded = state.setdefault("log_hashes", {}).get(key)
     if path.exists() and recorded and hashlib.sha256(path.read_bytes()).hexdigest() != recorded:
-        raise Refused(f"{path.name} was changed outside the CLI; the lead checks it (ACTION=verify) and "
+        raise Refused(f"{key} was changed outside the CLI; the lead checks it (ACTION=verify) and "
                       f"accepts it with ACTION=verify ACCEPT=1")
     with open(path, "a", encoding="utf-8") as log:
         log.write(text)
-    state.setdefault("log_hashes", {})[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    state.setdefault("log_hashes", {})[key] = hashlib.sha256(path.read_bytes()).hexdigest()
     return header
 
 
@@ -298,14 +482,18 @@ def git(*args, cwd=None):
 
 
 def end_session(state, agent, reason, automatic, recipient=None):
-    """Rule 1.6: the session-end HANDOFF. Releases the build slot, gives up the lead, keeps the
-    claims for the lead to reassign unless a recipient is provided."""
+    """Rule 1.6: the session-end HANDOFF. Releases this participant's host build slot, gives up
+    its lead if held, and keeps claims for the lead unless a recipient is provided."""
     lines = []
-    if state["slot"] == agent:
-        state["slot"] = None
+    if release_host_slot(settings.BOARD, agent):
         lines.append("Build slot: released.")
     else:
-        lines.append(f"Build slot: {'held by ' + state['slot'] if state['slot'] else 'free'}.")
+        slot = host_slot_read()
+        if slot.get("holder"):
+            suffix = "" if slot.get("board") == settings.BOARD else f" on {slot['board']}"
+            lines.append(f"Build slot: held by {slot['holder']}{suffix}.")
+        else:
+            lines.append("Build slot: free.")
     if state["lead"] == agent:
         lines.append(f"Lead: transferred to {recipient}." if recipient else
                      "Lead: given up; the next active agent takes it with ACTION=lead OP=take.")
@@ -318,7 +506,14 @@ def end_session(state, agent, reason, automatic, recipient=None):
     subject = f"session ended ({'automatic: ' if automatic else ''}{reason})"
     header = append(state, agent, "HANDOFF", subject, (reason_body(automatic) + "\n\n" + "\n".join(lines)).strip())
     transfer_work(state, agent, recipient)
-    state["agents"].setdefault(agent, {})["status"] = "ended"
+    info = state["agents"].setdefault(agent, {})
+    info["status"] = "ended"
+    platform = settings.platform_of(agent)
+    session = info.get("session")
+    if platform and session:
+        skey = f"{platform}:{session}"
+        if state.get("sessions", {}).get(skey) == agent:
+            del state["sessions"][skey]
     return header
 
 
@@ -341,10 +536,16 @@ def automatic_end(state, agent, reason, recipient=None):
         end_session(state, agent, reason, automatic=True, recipient=recipient)
     except Refused:
         # If the log was changed outside the CLI, release the state without overwriting it.
-        if state["slot"] == agent:
-            state["slot"] = None
+        release_host_slot(settings.BOARD, agent)
         transfer_work(state, agent, recipient)
-        state["agents"].setdefault(agent, {})["status"] = "ended"
+        info = state["agents"].setdefault(agent, {})
+        info["status"] = "ended"
+        platform = settings.platform_of(agent)
+        session = info.get("session")
+        if platform and session:
+            skey = f"{platform}:{session}"
+            if state.get("sessions", {}).get(skey) == agent:
+                del state["sessions"][skey]
 
 
 def short(path):
