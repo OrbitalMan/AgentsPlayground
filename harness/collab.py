@@ -413,6 +413,8 @@ def main():
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1
+    if action in ("start", "status"):
+        result = settings.with_local_worker_guide(result)
     print(result)
     return 0
 

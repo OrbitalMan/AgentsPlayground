@@ -222,7 +222,7 @@ def session_start(event):
         touch(state, event, force=True)
         state["seen"][event.agent] = log_sizes(event.agent, st.agent_workflow(state, event.agent))
         text = summary(state, event.agent)
-    return Decision(context=text)
+    return Decision(context=settings.with_local_worker_guide(text))
 
 
 def session_end(event):

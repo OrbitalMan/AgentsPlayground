@@ -130,3 +130,7 @@ Use one shared local copy of the harness for all boards on the host. Git ignore 
 2. Move the entire old `collab-logs/` directory into an ignored archive under `local/`. Keep its logs and state together.
 3. Register the repository boards, copy or adapt rules into each new board, and start fresh participant sessions. Review any open claims or pending commit notices in the archive and reassign them explicitly as needed.
 4. To roll back, stop the new sessions and watchers, archive the new directory, restore the previous code and local config, and move the old directory back into place.
+
+## Discovering local delegation
+
+Place a host-specific guide at `local/local-worker.md` in the harness checkout, or symlink it to an existing guide. Include installed model tags, a bounded example, verification steps and fallback behavior. Collab displays the guide path at hooked session start and in CLI start and status output when the file exists. This pointer documents the host setup. Workers launch only when a participant selects one.

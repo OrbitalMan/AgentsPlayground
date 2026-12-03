@@ -341,3 +341,10 @@ FORBIDDEN_TERMS = ["hl2-decompiled", "work/hl2-decompiled"]
 DOC_SUFFIXES = (".md",)
 DOC_NAMES = {".gitignore"}
 KINDS = ("CLAIM", "STATUS", "FINDINGS", "DONE", "COMMIT", "HANDOFF", "QUESTION", "ACK")
+
+
+def with_local_worker_guide(message):
+    guide = PLAYGROUND / "local" / "local-worker.md"
+    if guide.is_file():
+        return f"{message}\nLocal LLM delegation guide: {guide.resolve()}"
+    return message
