@@ -270,7 +270,10 @@ def departed_after_signoff(state, agent):
     """Recover an explicit sign-off that a follow-up CLI heartbeat used to undo."""
     if alive(state, agent):
         return False
-    for path in sorted(settings.WORKFLOWS_DIR.glob(f"*/{agent}-????-??-??.md"), reverse=True):
+    # Only the agent's current workflow says whether its latest session signed off; another
+    # workflow's older HANDOFF (or newer chatter) says nothing about it.
+    wf_dir = settings.WORKFLOWS_DIR / agent_workflow(state, agent)
+    for path in sorted(wf_dir.glob(f"{agent}-????-??-??.md"), reverse=True):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != state["log_hashes"].get(rel_log_key(path)):
             return False
@@ -448,7 +451,7 @@ def last_entry_kind(agent):
     if not settings.WORKFLOWS_DIR.is_dir():
         return None, None
     logs = sorted(settings.WORKFLOWS_DIR.glob(f"*/{agent}-????-??-??.md"),
-                  key=lambda p: (p.name[-13:], p.as_posix()))
+                  key=lambda p: (p.name[-13:], p.stat().st_mtime, p.as_posix()))
     for log in reversed(logs):
         headers = [line for line in log.read_text(errors="replace").splitlines() if line.startswith("### ")]
         if headers:
@@ -498,10 +501,13 @@ def end_session(state, agent, reason, automatic, recipient=None):
     """Rule 1.6: the session-end HANDOFF. Releases this participant's host build slot, gives up
     its lead if held, and keeps claims for the lead unless a recipient is provided."""
     lines = []
-    if release_host_slot(settings.BOARD, agent):
+    # The slot is released only after the HANDOFF is written: a refused append (a log changed
+    # outside the CLI) must leave the agent holding everything it held.
+    slot = host_slot_read()
+    holds_slot = slot_held_by(slot, settings.BOARD, agent)
+    if holds_slot:
         lines.append("Build slot: released.")
     else:
-        slot = host_slot_read()
         if slot.get("holder"):
             suffix = "" if slot.get("board") == settings.BOARD else f" on {slot['board']}"
             lines.append(f"Build slot: held by {slot['holder']}{suffix}.")
@@ -518,6 +524,8 @@ def end_session(state, agent, reason, automatic, recipient=None):
         lines.append("Commits not announced: " + ", ".join(pending) + ".")
     subject = f"session ended ({'automatic: ' if automatic else ''}{reason})"
     header = append(state, agent, "HANDOFF", subject, (reason_body(automatic) + "\n\n" + "\n".join(lines)).strip())
+    if holds_slot:
+        release_host_slot(settings.BOARD, agent)
     transfer_work(state, agent, recipient)
     info = state["agents"].setdefault(agent, {})
     info["status"] = "ended"

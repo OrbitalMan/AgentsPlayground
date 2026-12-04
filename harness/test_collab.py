@@ -226,6 +226,29 @@ class Usage(unittest.TestCase):
         events.decide(events.Event("codex", "UserPromptSubmit", REPO, "s-codex"))
         self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
 
+    def test_refused_signoff_keeps_the_build_slot(self):
+        set_host_slot("claude")
+        with st.locked() as state:
+            st.append(state, "claude", "STATUS", "a", "one")
+        with open(st.log_path("claude"), "a") as handle:
+            handle.write("forged\n")
+        with self.assertRaises(st.Refused):
+            with st.locked() as state:
+                st.end_session(state, "claude", "done", automatic=False)
+        self.assertEqual(st.host_slot_read()["holder"], "claude")
+
+    def test_old_handoff_in_another_workflow_is_not_a_signoff(self):
+        with st.locked() as state:
+            st.heartbeat(state, "codex", workflow="zeta")
+            st.end_session(state, "codex", "done", automatic=False)
+            st.heartbeat(state, "codex", workflow="alpha")
+            st.append(state, "codex", "STATUS", "working", "Still on it.")
+            state["agents"]["codex"].update(last_seen=0, pid=None)
+            self.assertFalse(st.departed_after_signoff(state, "codex"))
+            st.end_session(state, "codex", "done", automatic=False)
+            state["agents"]["codex"].update(status="active", last_seen=0, pid=None)
+            self.assertTrue(st.departed_after_signoff(state, "codex"))
+
 
 class Shell(unittest.TestCase):
     def test_chains_wrappers_and_nested_scripts(self):
