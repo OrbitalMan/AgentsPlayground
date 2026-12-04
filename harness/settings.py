@@ -19,6 +19,13 @@ HOOK_BACKUPS = PLAYGROUND / "local" / "hook-backups"
 # macOS volumes here are case-insensitive: paths compare case-folded.
 CASE_FOLD = sys.platform == "darwin"
 
+
+def path_key(path):
+    """A path as the file system identifies it: resolved, and case-folded where names ignore case."""
+    key = os.path.realpath(str(path))
+    return key.casefold() if CASE_FOLD else key
+
+
 # Hook adapters are a subset of the participants that can use the CLI.
 AGENTS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
 PLATFORMS = {**AGENTS, "opencode": "OpenCode"}
@@ -153,7 +160,7 @@ def _load_registry():
         name = cfg.get("board") or normalize_board_name(repo.name)
         boards[name] = _make_board(name, repo, ws, collab_root)
         default_name = name
-    locations = [board.common_dir or board.repo for board in boards.values()]
+    locations = [path_key(board.common_dir or board.repo) for board in boards.values()]
     if len(locations) != len(set(locations)):
         raise ValueError("register each Git repository under only one board")
     return cfg_path, cfg, collab_root, boards, default_name
@@ -263,7 +270,9 @@ def checkout_for(path):
         if not marker.exists():
             continue
         common = marker.resolve() if marker.is_dir() else _git_common_dir(checkout)
-        return checkout, next((board for board in BOARDS.values() if common and board.common_dir == common), None)
+        key = path_key(common) if common else None
+        return checkout, next((board for board in BOARDS.values()
+                               if key and board.common_dir and path_key(board.common_dir) == key), None)
     return None, None
 
 

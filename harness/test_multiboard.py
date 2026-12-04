@@ -70,6 +70,12 @@ class MultiBoard(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    @unittest.skipUnless(settings.CASE_FOLD, "needs a case-insensitive file system")
+    def test_wrong_case_path_still_routes_to_its_board(self):
+        wrong = Path(str(self.b).replace("/beta", "/BETA")) / "shared.py"
+        self.assertEqual(settings.checkout_for(wrong)[1].name, "b")
+        self.assertEqual(settings.resolve_board(paths=[str(wrong)]).name, "b")
+
     def test_registered_worktrees_share_claims_and_git_hooks(self):
         path = str(self.worktree / "shared.py")
         self.ok(self.cli(self.worktree, "codex", "claim", PATHS=path))

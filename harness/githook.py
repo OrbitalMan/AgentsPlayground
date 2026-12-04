@@ -46,7 +46,8 @@ def main():
     if board is None and os.environ.get("GIT_DIR"):
         # Git's pre-push runs from the Git directory in bare repositories.
         board = next((item for item in settings.BOARDS.values()
-                      if item.common_dir and os.path.realpath(os.environ["GIT_DIR"]) == str(item.common_dir)), None)
+                      if item.common_dir and settings.path_key(os.environ["GIT_DIR"]) == settings.path_key(item.common_dir)),
+                     None)
     if board is None:
         return 0
     settings.select_board(board)
