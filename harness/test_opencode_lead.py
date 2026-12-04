@@ -75,6 +75,30 @@ class OpenCodeLead(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIsNotNone(state.LOG_NAME.fullmatch(logs[0].name))
 
+    def dead_pid(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        return gone.pid
+
+    def test_relaunch_after_a_killed_launcher(self):
+        take = self.cli("opencode-test", "lead", OP="take", COLLAB_OPENCODE_SESSION="old", WORKFLOW="eval")
+        self.assertEqual(take.returncode, 0, take.stderr)
+        with state.locked() as info:
+            info["agents"]["opencode-test"]["launcher_pid"] = self.dead_pid()
+        result, messages, calls = self.launch(lambda *args: 0)
+        self.assertEqual((result, calls), (0, 1), messages)
+        self.assertIn("previous session gone", messages + "".join(
+            p.read_text() for p in (Path(BOARD_PATH) / "workflows" / "eval").glob("opencode-test-*.md")))
+        self.assertEqual(state.read()["agents"]["opencode-test"]["status"], "ended")
+
+    def test_live_launcher_stays_alive_past_staleness(self):
+        with state.locked() as info:
+            info["agents"]["opencode-test"] = {"status": "active", "session": "s", "last_seen": 0,
+                                               "launcher_pid": os.getpid()}
+            self.assertTrue(state.alive(info, "opencode-test"))
+            info["agents"]["opencode-test"]["launcher_pid"] = self.dead_pid()
+            self.assertFalse(state.alive(info, "opencode-test"))
+
     def test_active_lead_is_preserved(self):
         self.assertEqual(self.cli("claude", "lead", OP="take").returncode, 0)
         result, messages, calls = self.launch(None)

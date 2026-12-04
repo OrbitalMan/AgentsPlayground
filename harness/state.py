@@ -242,6 +242,16 @@ def alive(state, agent, at=None):
     info = state["agents"].get(agent)
     if not info or info.get("status") == "ended":
         return False
+    launcher = info.get("launcher_pid")
+    if launcher:
+        # A launcher (opencode_lead.py) holds the session exactly as long as its process lives.
+        try:
+            os.kill(launcher, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
     pid = info.get("pid")
     if pid:
         try:
@@ -346,6 +356,12 @@ def resolve_session_agent(state, platform, session, preferred=None, allocate=Fal
         if settings.platform_of(preferred) != platform:
             raise Refused(f"{preferred} does not belong to platform {platform}")
         info = state["agents"].get(preferred, {})
+        if session_conflicts(info, session) and not alive(state, preferred):
+            # The previous session is gone without signing off (a killed launcher, a closed
+            # terminal): end it on its behalf so this participant can start again.
+            automatic_end(state, preferred, "previous session gone without signing off")
+            for key in [k for k, v in sessions.items() if v == preferred and k != skey]:
+                del sessions[key]
         if session_conflicts(info, session) or (
                 skey and any(k != skey and v == preferred for k, v in sessions.items())):
             raise Refused(f"another session is active for {preferred}")
@@ -553,8 +569,9 @@ def transfer_work(state, agent, recipient):
 
 
 def automatic_end(state, agent, reason, recipient=None):
+    """end_session for hooks and launchers; returns its header, or None when the log was refused."""
     try:
-        end_session(state, agent, reason, automatic=True, recipient=recipient)
+        return end_session(state, agent, reason, automatic=True, recipient=recipient)
     except Refused:
         # If the log was changed outside the CLI, release the state without overwriting it.
         release_host_slot(settings.BOARD, agent)
@@ -567,6 +584,7 @@ def automatic_end(state, agent, reason, recipient=None):
             skey = f"{platform}:{session}"
             if state.get("sessions", {}).get(skey) == agent:
                 del state["sessions"][skey]
+        return None
 
 
 def short(path):

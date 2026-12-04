@@ -138,6 +138,10 @@ def lead_session(args, board, cwd, executable, directory):
         print(start.stdout, end="", file=sys.stderr)
         if start.returncode:
             return start.returncode
+        with settings.board_scope(board), st.locked() as state:
+            info = state["agents"].get(args.agent, {})
+            if info.get("session") == session:
+                info["launcher_pid"] = os.getpid()
         status = run_opencode(executable, args, cwd, env)
         return status
     finally:
@@ -145,7 +149,11 @@ def lead_session(args, board, cwd, executable, directory):
             info = state["agents"].get(args.agent, {})
             if info.get("status") == "active" and info.get("session") == session:
                 reason = "OpenCode exited" if status == 0 else "OpenCode run failed or stopped"
-                print(st.end_session(state, args.agent, reason, automatic=True), file=sys.stderr)
+                # automatic_end still releases the role when the log was changed outside the CLI.
+                header = st.automatic_end(state, args.agent, reason)
+                info.pop("launcher_pid", None)
+                print(header or f"OpenCode lead: signed off ({reason}); its log was changed outside "
+                      "the CLI, so no HANDOFF entry was written", file=sys.stderr)
 
 
 def main():
@@ -166,7 +174,7 @@ def main():
     except subprocess.TimeoutExpired:
         print(f"OpenCode lead: the turn exceeded {args.timeout} seconds", file=sys.stderr)
         return 1
-    except (ValueError, OSError, KeyError, st.Refused) as error:
+    except (ValueError, OSError, KeyError, st.Refused, st.Corrupt) as error:
         print(f"OpenCode lead: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -174,5 +182,7 @@ def main():
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # Closing the terminal (SIGHUP) or a kill (SIGTERM) runs the sign-off like Ctrl-C does.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.default_int_handler)
     sys.exit(main())

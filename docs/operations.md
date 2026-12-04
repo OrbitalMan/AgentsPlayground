@@ -25,7 +25,10 @@ a separate participant ID. OpenCode starts in the selected checkout, receives
 the board rules, and inherits its own participant and workflow. Ask it to
 acknowledge the rules and check status before assigning work. It signs off and
 releases its lead and build slot when the launcher exits normally or handles a
-failed or interrupted run.
+failed or interrupted run, including Ctrl-C, SIGTERM and a closed terminal
+(SIGHUP). The launcher records its process with the session, so the board sees
+the lead as gone as soon as the launcher dies. After a SIGKILL, the next launch
+for the same participant ends the dead session on its behalf and starts again.
 
 Use `--prompt 'Check Collab status and report the current lead.'` for a
 single turn with JSON events. The headless session permits the Collab status

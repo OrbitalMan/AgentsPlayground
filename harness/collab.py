@@ -212,6 +212,7 @@ def activate_session(state, agent, workflow=None):
     was_active = st.alive(state, agent)
     if not was_active:
         info.pop("pid", None)
+        info.pop("launcher_pid", None)
     st.heartbeat(state, agent, session=session, workflow=workflow)
     return was_active
 
