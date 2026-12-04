@@ -45,6 +45,17 @@ LEGACY_PUSH = (
 )
 
 
+def interpreter():
+    """An absolute Python 3.10+ for Git hooks. GUI Git clients (SourceTree, Fork) run hooks with a
+    minimal PATH where `python3` is the system 3.9, which cannot import the harness. The stable
+    PATH link (e.g. /opt/homebrew/bin/python3) is kept when it is this interpreter, so upgrades
+    of the versioned path do not break the hooks."""
+    found = shutil.which("python3")
+    if found and os.path.realpath(found) == os.path.realpath(sys.executable):
+        return found
+    return sys.executable
+
+
 def cmd(agent):
     return f"AGENT={agent} python3 {shlex.quote(str(HOOK))}"
 
@@ -183,7 +194,8 @@ def hook_change(path, remove):
             raise SystemExit(f"{path}: existing hook is disabled")
         marker = " (created)" if created else ""
         guard = shlex.quote(str(settings.HARNESS / "githook.py"))
-        block = f"# collab-begin{marker}\nHOOK={path.name} python3 {guard} || exit $?\n# collab-end\n"
+        python = shlex.quote(interpreter())
+        block = f"# collab-begin{marker}\nHOOK={path.name} {python} {guard} || exit $?\n# collab-end\n"
         replacement = header + newline + block + body
     return (path, replacement, 0o755) if replacement != old else None
 
