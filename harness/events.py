@@ -1,7 +1,9 @@
 """Hook events, normalized across Claude Code, Codex and Antigravity, and what each one decides.
 
 An Event carries the agent, the event kind and the tool call in one shape; `decide` returns a
-Decision the adapter turns into each agent's own output format.
+Decision the adapter turns into each agent's own output format. Hooks guide and never refuse:
+what the rules say about a call arrives as advice, and what an agent still owes the board arrives
+as a reminder with its next prompt. Only sessions already bound on a board take part.
 """
 import json
 import os
@@ -26,7 +28,6 @@ class Event:
     session: str = ""
     shell: str = ""                # a shell command line
     paths: list = field(default_factory=list)   # files a write tool changes
-    stop_active: bool = False
     background: str = None         # Claude's background task list, as text
     reason: str = ""
     transcript: str = ""
@@ -34,8 +35,7 @@ class Event:
 
 @dataclass
 class Decision:
-    deny: str = None               # PreToolUse: refuse the call
-    block: str = None              # Stop: keep working on this
+    advice: str = None             # PreToolUse: what the rules say about this call
     context: str = None            # text added to the agent's context
 
 
@@ -44,6 +44,17 @@ def in_scope(event):
     return any(p and (any(policy.under(p, r) for r in settings.SCOPE_ROOTS)
                       or (board := settings.checkout_for(p)[1]) is not None and board.name == settings.BOARD)
                for p in places)
+
+
+def reaches_scope(event):
+    """In scope, or a tool call from outside aimed back at it (a protected file, a command naming
+    the workspace). Reads no state and takes no lock."""
+    if in_scope(event):
+        return True
+    if event.kind != "PreToolUse":
+        return False
+    return (any(policy.protected(p) for p in event.paths)
+            or bool(event.shell) and policy.reaches_scope(event.shell, event.cwd))
 
 
 def agent_pid():
@@ -101,37 +112,37 @@ def decide(event):
                     if agent:
                         session_end(Event(agent=agent, kind=event.kind, session=event.session, reason=event.reason))
             return Decision()
-        if event.session and in_scope(event):
-            with st.locked() as state:
-                platform = settings.platform_of(event.agent)
-                bound = st.bound_agent(state, platform, event.session)
-                if not bound and event.kind != "StopFailure":
-                    bound = st.resolve_session_agent(state, platform, event.session, allocate=True)
-                    touch(state, Event(agent=bound, kind=event.kind, session=event.session), force=True)
-                if not bound:
-                    return Decision()
-                event.agent = bound
-        elif event.session:
-            if event.kind in RETURN_KINDS:
+        if not reaches_scope(event):
+            if event.session and event.kind in RETURN_KINDS:
                 revive_everywhere(event)
-            # Judged as this board's participant for the session; a session this board does not
-            # know is a non-participant that never holds the lead, a claim or the slot, never the
-            # bare platform name (which may be the lead) or a name borrowed from another board.
-            platform = settings.platform_of(event.agent)
-            event.agent = (st.bound_agent(st.read(), platform, event.session)
-                           or f"{platform}-{settings.UNBOUND_TAG}")
+            return Decision()
+        if event.session:
+            # Participants opt in (the CLI's start or lead take, a launcher); a session no one
+            # bound on this board is left alone: no lock, no state write, no guidance.
+            bound = st.bound_agent(st.read(), settings.platform_of(event.agent), event.session)
+            if not bound:
+                return Decision()
+            event.agent = bound
         return decide_on_board(event)
 
 
 def revive_everywhere(event):
-    """A new prompt or session start cancels this session's sign-off on every board, even when
-    the prompt itself happens outside the scope roots."""
+    """A new prompt or session start outside the scope roots still cancels a bound session's
+    sign-off on every board. Only a board where this session is bound and ended is locked."""
     platform = settings.platform_of(event.agent)
     for candidate in settings.BOARDS.values():
-        with settings.board_scope(candidate), st.locked() as state:
-            agent = st.bound_agent(state, platform, event.session)
-            if agent and state["agents"].get(agent, {}).get("status") == "ended":
-                touch(state, Event(agent=agent, kind=event.kind, session=event.session), force=True)
+        with settings.board_scope(candidate):
+            if not ended_binding(st.read(), platform, event.session):
+                continue
+            with st.locked() as state:
+                agent = ended_binding(state, platform, event.session)
+                if agent:
+                    touch(state, Event(agent=agent, kind=event.kind, session=event.session), force=True)
+
+
+def ended_binding(state, platform, session):
+    agent = st.bound_agent(state, platform, session)
+    return agent if agent and state["agents"].get(agent, {}).get("status") == "ended" else None
 
 
 def decide_on_board(event):
@@ -151,36 +162,29 @@ def decide_on_board(event):
 
 
 def pre_tool(event):
-    scoped = in_scope(event)
-    notes = []
+    """Every call goes ahead; the rules it touches come back as advice."""
+    notes, reasons = [], []
     with st.locked() as state:
-        if not scoped:
+        if not in_scope(event):
             # Elsewhere only the protected files and commands aimed back at this workspace count.
             reasons = [policy.check_write(state, event.agent, p, auto=False) for p in event.paths
                        if policy.protected(p)]
-            reasons = [r for r in reasons if r]
             if event.shell:
                 reasons += policy.judge_shell(state, event.agent, event.shell, event.cwd, notes, in_scope=False)
-            return Decision(deny=("Collab rules: " + " | ".join(dict.fromkeys(reasons))) if reasons else None)
-        touch(state, event)
-        if st.platform_usage_paused(state, event.agent):
-            notes.append(usage.NOTICE)
-        version = st.rules_version()
-        if state["acks"].get(event.agent, 0) < version:
-            if event.paths or (event.shell and not policy.read_only_command(event.shell, event.cwd)):
-                return Decision(deny=(
-                    f"RULES.md is at version {version} and you have not acknowledged it (rule 6). Read "
-                    f"{settings.RULES}, then run: AGENT={event.agent} ACTION=ack {CLI}"))
-        reasons = []
-        for path in event.paths:
-            reason = policy.check_write(state, event.agent, path)
-            if reason:
-                reasons.append(reason)
-        if event.shell:
-            reasons += policy.judge_shell(state, event.agent, event.shell, event.cwd, notes)
-    if reasons:
-        return Decision(deny="Collab rules: " + " | ".join(dict.fromkeys(reasons)))
-    return Decision(context=" ".join(notes) or None)
+        else:
+            touch(state, event)
+            if st.platform_usage_paused(state, event.agent):
+                notes.append(usage.NOTICE)
+            version = st.rules_version()
+            if state["acks"].get(event.agent, 0) < version and (
+                    event.paths or (event.shell and not policy.read_only_command(event.shell, event.cwd))):
+                reasons.append(f"RULES.md is at version {version} and you have not acknowledged it (rule 6). "
+                               f"Read {settings.RULES}, then run: AGENT={event.agent} ACTION=ack {CLI}")
+            reasons += [policy.check_write(state, event.agent, path) for path in event.paths]
+            if event.shell:
+                reasons += policy.judge_shell(state, event.agent, event.shell, event.cwd, notes)
+    advice = " | ".join(dict.fromkeys(r for r in reasons if r))
+    return Decision(advice=advice or None, context=" ".join(notes) or None)
 
 
 def post_tool(event):
@@ -214,31 +218,32 @@ def usage_context(event):
 
 
 def stop(event):
+    """A heartbeat only: Stop cannot add a note without continuing the turn, so what the agent
+    still owes the board arrives as reminders with its next prompt."""
     with st.locked() as state:
-        if st.session_conflicts(state["agents"].get(event.agent, {}), event.session):
-            return Decision()
-        touch(state, event, force=True)
-        if event.stop_active:
-            return Decision()
-        reasons = []
-        pending = state["pending_commits"].get(event.agent) or []
-        if pending:
-            reasons.append(
-                f"Announce your commit {pending[0]} (rule 4.2): AGENT={event.agent} ACTION=post KIND=COMMIT "
-                f"HASH={pending[0]} SUBJECT='<what>' {CLI} <<'EOF' (tests run, what is open) EOF")
-        version = st.rules_version()
-        if state["acks"].get(event.agent, 0) < version:
-            reasons.append(f"Acknowledge RULES.md v{version} (rule 6): AGENT={event.agent} ACTION=ack {CLI}")
-        others = [] if st.platform_usage_paused(state, event.agent) else st.awaiting_handoff(state, event.agent)
-        if others and not watching(event):
-            reasons.append(
-                f"Awaiting handoff from {', '.join(settings.display_name(o) for o in others)}: keep a collab watcher running "
-                f"in the background (rule 1.5) and rerun it after each wake: "
-                f"AGENT={event.agent} BOARD={settings.BOARD} bash {settings.WATCHER}")
-        elif others and settings.platform_of(event.agent) == "codex":
-            reasons.append("Await the running collaboration watcher's result in this turn. "
-                           "An unattended shell process cannot deliver a new assignment by itself.")
-    return Decision(block=" ".join(reasons) or None)
+        if not st.session_conflicts(state["agents"].get(event.agent, {}), event.session):
+            touch(state, event, force=True)
+    return Decision()
+
+
+def reminders(state, event):
+    """What the agent still owes the board, besides the RULES.md ack (each caller words that)."""
+    items = []
+    pending = state["pending_commits"].get(event.agent) or []
+    if pending:
+        items.append(
+            f"Announce your commit {pending[0]} (rule 4.2): AGENT={event.agent} ACTION=post KIND=COMMIT "
+            f"HASH={pending[0]} SUBJECT='<what>' {CLI} <<'EOF' (tests run, what is open) EOF")
+    others = [] if st.platform_usage_paused(state, event.agent) else st.awaiting_handoff(state, event.agent)
+    if others and not watching(event):
+        items.append(
+            f"Awaiting handoff from {', '.join(settings.display_name(o) for o in others)}: keep a collab watcher running "
+            f"in the background (rule 1.5) and rerun it after each wake: "
+            f"AGENT={event.agent} BOARD={settings.BOARD} bash {settings.WATCHER}")
+    elif others and settings.platform_of(event.agent) == "codex":
+        items.append("Await the running collaboration watcher's result before ending your turn. "
+                     "An unattended shell process cannot deliver a new assignment by itself.")
+    return items
 
 
 def watching(event):
@@ -249,7 +254,7 @@ def session_start(event):
     with st.locked() as state:
         touch(state, event, force=True)
         state["seen"][event.agent] = log_sizes(event.agent, st.agent_workflow(state, event.agent))
-        text = summary(state, event.agent)
+        text = "\n".join([summary(state, event.agent)] + reminders(state, event))
     return Decision(context=settings.with_local_worker_guide(text))
 
 
@@ -296,6 +301,7 @@ def prompt(event):
         version = st.rules_version()
         if state["acks"].get(event.agent, 0) < version:
             notes.append(f"RULES.md v{version} is not acknowledged: read it, then AGENT={event.agent} ACTION=ack {CLI}")
+        notes += reminders(state, event)
     return Decision(context="\n".join(notes) or None)
 
 

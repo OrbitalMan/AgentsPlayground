@@ -138,10 +138,10 @@ class MultiBoard(unittest.TestCase):
                      self.logs / "b" / "workflows" / "default" / "claude-2026-12-02.md"):
             self.assertNotEqual(self.cli(self.a, "claude", "claim", PATHS=str(path)).returncode, 0)
             result = events.decide(events.Event("claude", "PreToolUse", str(self.a), paths=[str(path)]))
-            self.assertIn("outside the active board", result.deny)
+            self.assertIn("outside the active board", result.advice)
         foreign = f"BOARD=b AGENT=claude ACTION=post python3 {settings.CLI}"
         result = events.decide(events.Event("claude", "PreToolUse", str(self.a), shell=foreign))
-        self.assertIn("active board (a)", result.deny)
+        self.assertIn("active board (a)", result.advice)
         self.ok(self.cli(self.a, "claude", "slot", OP="claim"))
         self.assertIn("held by claude on a", self.cli(self.b, "codex", "slot", OP="claim").stderr)
         self.ok(self.cli(self.b, "codex", "post", KIND="HANDOFF", END="1"))
@@ -149,18 +149,20 @@ class MultiBoard(unittest.TestCase):
         self.ok(self.cli(self.a, "claude", "post", KIND="HANDOFF", END="1"))
         self.assertIsNone(state.host_slot_read()["holder"])
 
-    def test_hooks_bind_exact_sibling_and_late_end(self):
-        # An empty board's initial Claude lead is a placeholder for its first native session.
+    def test_hooks_never_bind_and_late_end_reaches_the_bound_sibling(self):
         with settings.board_scope("a"), state.locked() as info:
             info.clear()
             info.update(state.empty())
         for session in ("alpha", "beta"):
             payload = {"cwd": str(self.a), "session_id": session, "hook_event_name": "SessionStart"}
-            self.ok(self.script(self.a, "hook.py", json.dumps(payload), AGENT="claude"))
+            self.assertEqual(self.ok(self.script(self.a, "hook.py", json.dumps(payload), AGENT="claude")), "")
+        first, second = "claude", "claude-2"
         with settings.board_scope("a"), state.locked() as info:
-            first = state.bound_agent(info, "claude", "alpha")
-            second = state.bound_agent(info, "claude", "beta")
-            self.assertEqual((first, second), ("claude", "claude-2"))
+            self.assertEqual(info.get("sessions", {}), {})
+            # Participants opt in; bind them as the CLI's start would.
+            for agent, session in ((first, "alpha"), (second, "beta")):
+                state.resolve_session_agent(info, "claude", session, preferred=agent)
+                state.heartbeat(info, agent, session=session)
             info["lead"] = first
             info["acks"][second] = 1
         self.ok(self.cli(self.a, first, "slot", OP="claim"))

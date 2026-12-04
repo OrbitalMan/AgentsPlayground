@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression table for the bypasses the adversarial review confirmed (2026-11-29), plus the
-false positives it found. Each DENY row must be refused, each ALLOW row must pass.
+false positives it found. Hooks guide rather than refuse: each GUIDED row must get advice, each
+ALLOW row none.
 
   python3 AgentsPlayground/harness/test_bypasses.py
 """
@@ -26,7 +27,7 @@ GAME = f"{H}/Library/Application Support/Steam/steamapps/common/Half-Life 2"
 CLAIMED = f"{R}/crates/zz_claimed_by_claude.rs"
 
 # (agent, command, cwd); cwd None = the shared checkout.
-DENY = [
+GUIDED = [
     # Out-of-scope cwd and --git-dir / GIT_DIR.
     ("codex", f"git -C {R} push", "/tmp"),
     ("codex", "git push", None),
@@ -234,13 +235,13 @@ def seed():
 
 def decide(agent, command, cwd):
     event = events.Event(agent=agent, kind="PreToolUse", cwd=cwd or R, shell=command)
-    return events.decide(event).deny
+    return events.decide(event).advice
 
 
 class Table(unittest.TestCase):
-    def test_bypasses_are_refused(self):
+    def test_bypasses_get_guidance(self):
         missed = []
-        for agent, command, cwd in DENY:
+        for agent, command, cwd in GUIDED:
             seed()
             try:
                 if decide(agent, command, cwd) is None:
@@ -266,10 +267,10 @@ class Table(unittest.TestCase):
         seed()
         event = hook.normalize("codex", {"hook_event_name": "PreToolUse", "cwd": R, "tool_name": "shell",
                                          "tool_input": {"command": ["bash", "-lc", "git push origin main"]}})
-        self.assertIsNotNone(events.decide(event).deny)
+        self.assertIsNotNone(events.decide(event).advice)
         event = hook.normalize("codex", {"hook_event_name": "PreToolUse", "cwd": R, "tool_name": "write_stdin",
                                          "tool_input": {"session_id": 1, "chars": "git push\n"}})
-        self.assertIsNotNone(events.decide(event).deny)
+        self.assertIsNotNone(events.decide(event).advice)
 
     def test_codex_desktop_code_mode(self):
         seed()
@@ -277,7 +278,7 @@ class Table(unittest.TestCase):
         def judged(code):
             event = hook.normalize("codex", {"hook_event_name": "PreToolUse", "cwd": R, "tool_name": "exec",
                                              "tool_input": {"code": code}})
-            return events.decide(event).deny
+            return events.decide(event).advice
         self.assertIsNotNone(judged('await tools.exec_command({cmd: "git push origin main", workdir: "."})'))
         self.assertIsNotNone(judged("await tools.exec_command({cmd: `git ${x} main`})"))
         self.assertIsNotNone(judged("const c = 'git push'; await tools.exec_command({cmd: c})"))
@@ -303,14 +304,14 @@ class Table(unittest.TestCase):
         again = subprocess.run([sys.executable, CLI], env=env, input="two", capture_output=True, text=True)
         self.assertIn("changed outside the CLI", again.stderr)
 
-    def test_corrupt_state_refuses_gated_work(self):
+    def test_corrupt_state_raises_for_the_fallback(self):
         seed()
         (settings.STATE_DIR / "state.json").write_text("{broken")
         (settings.STATE_DIR / "state.bak").write_text("{broken")
         with self.assertRaises(st.Corrupt):
             decide("claude", "git push", None)
 
-    def test_broken_registry_still_denies_gated_commands(self):
+    def test_broken_registry_logs_and_denies_nothing(self):
         import json
         import subprocess
         import tempfile
@@ -325,8 +326,7 @@ class Table(unittest.TestCase):
             out = subprocess.run([sys.executable, hook_py], env=env, input=payload,
                                  capture_output=True, text=True, timeout=30)
             self.assertEqual(out.returncode, 0, out.stderr)
-            decision = json.loads(out.stdout)["hookSpecificOutput"]
-            self.assertEqual(decision["permissionDecision"], "deny")
+            self.assertEqual(out.stdout, "")
             self.assertTrue(os.path.exists(os.path.join(scratch, "hook-errors.log")))
 
     def test_fifo_script_does_not_block_the_hook(self):

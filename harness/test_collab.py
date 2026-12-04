@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Tests for the collab harness: every rule and the bypass forms, against a temporary collab folder.
+Rules arrive as guidance: pre() returns the advice a call gets, None when it gets none.
 
   python3 AgentsPlayground/harness/test_collab.py
 """
+import io
 import json
 import os
 import shlex
@@ -71,7 +73,7 @@ def set_host_slot(holder, board=None):
 
 def pre(agent="claude", command=None, paths=(), cwd=REPO):
     event = events.Event(agent=agent, kind="PreToolUse", cwd=cwd, shell=command or "", paths=list(paths))
-    return events.decide(event).deny
+    return events.decide(event).advice
 
 
 class CliLiveness(unittest.TestCase):
@@ -244,11 +246,11 @@ class Usage(unittest.TestCase):
             state["acks"]["claude-2"] = state["acks"].get("claude", 0)
         outside = tempfile.mkdtemp()
         command = f"git -C {shlex.quote(REPO)} checkout -b x"
-        for session in ("s2", "never-bound"):
+        decision = events.decide(events.Event("claude", "PreToolUse", outside, "s2", shell=command))
+        self.assertIn("lead", decision.advice or "")
+        for session in ("s1", "never-bound"):
             decision = events.decide(events.Event("claude", "PreToolUse", outside, session, shell=command))
-            self.assertIn("lead", decision.deny or "", session)
-        lead = events.decide(events.Event("claude", "PreToolUse", outside, "s1", shell=command))
-        self.assertIsNone(lead.deny)
+            self.assertIsNone(decision.advice, session)
 
     def test_busy_host_lock_writes_no_handoff(self):
         import fcntl
@@ -288,10 +290,6 @@ class Usage(unittest.TestCase):
             st.end_session(state, "codex", "done", automatic=False)
         events.decide(events.Event("codex", "UserPromptSubmit", tempfile.mkdtemp(), "s-codex"))
         self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
-
-    def test_unbound_tag_is_never_a_participant(self):
-        self.assertFalse(settings.valid_agent("claude-" + settings.UNBOUND_TAG))
-        self.assertTrue(settings.valid_agent("claude-2"))
 
     def test_refused_signoff_keeps_the_build_slot(self):
         set_host_slot("claude")
@@ -343,7 +341,7 @@ class Git(unittest.TestCase):
     def setUp(self):
         reset()
 
-    def test_denied_alias_call_records_no_commit_head(self):
+    def test_advised_alias_call_records_its_commit_head(self):
         if not policy.run(["git", "rev-parse", "HEAD"], cwd=REPO):
             subprocess.run(["git", "-C", REPO, "-c", "user.name=t", "-c", "user.email=t@t", "-c",
                             "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "base"], check=True)
@@ -351,16 +349,15 @@ class Git(unittest.TestCase):
         self.addCleanup(subprocess.run, ["git", "-C", REPO, "config", "--unset", "alias.ci"])
         with st.locked() as state:
             self.assertTrue(policy.judge_shell(state, "claude-2", "git ci -m x && git checkout -b q", REPO, []))
-            self.assertFalse(state["heads"].get("claude-2"))
+            self.assertTrue(state["heads"].get("claude-2"))
 
-    def test_denied_call_records_no_commit_head(self):
+    def test_advised_call_records_its_commit_head(self):
         if not policy.run(["git", "rev-parse", "HEAD"], cwd=REPO):
             subprocess.run(["git", "-C", REPO, "-c", "user.name=t", "-c", "user.email=t@t", "-c",
                             "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "base"], check=True)
         with st.locked() as state:
+            # The push is advised against, but the call runs, so its commit still needs announcing.
             self.assertTrue(policy.judge_shell(state, "claude", "git commit -m a && git push", REPO, []))
-            self.assertFalse(state["heads"].get("claude"))
-            self.assertFalse(policy.judge_shell(state, "claude", "git commit -m a", REPO, []))
             self.assertTrue(state["heads"].get("claude"))
 
     def test_push_forms_are_refused(self):
@@ -493,22 +490,22 @@ class Misc(unittest.TestCase):
         self.assertIsNone(pre("claude", f"cat {TMP}/RULES.md"))
         self.assertIsNone(pre("claude", f"AGENT=claude ACTION=ack python3 {settings.CLI}"))
 
-    def test_stop_asks_for_commit_ack_and_watcher(self):
+    def test_prompt_reminds_of_commit_ack_and_watcher(self):
         with st.locked() as state:
             state["pending_commits"]["claude"] = ["abc1234567"]
             state["acks"]["claude"] = 3
-        decision = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO, background="[]"))
-        self.assertIn("abc1234567", decision.block)
-        self.assertIn("Acknowledge", decision.block)
-        self.assertIn("watcher", decision.block)
-        again = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO, stop_active=True))
-        self.assertIsNone(again.block)
+        self.assertEqual(events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO)), events.Decision())
+        for kind in ("UserPromptSubmit", "SessionStart"):
+            context = events.decide(events.Event(agent="claude", kind=kind, cwd=REPO)).context
+            self.assertIn("abc1234567", context, kind)
+            self.assertIn("ACTION=ack", context, kind)
+            self.assertIn("watcher", context, kind)
         fake = subprocess.Popen(["bash", "-c", "exec -a collab_watch.sh sleep 30"])
         try:
             (settings.STATE_DIR / "watch-claude.pid").write_text(str(fake.pid))
             time.sleep(0.2)
-            watching = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO))
-            self.assertNotIn("watcher", watching.block)
+            watching = events.decide(events.Event(agent="claude", kind="UserPromptSubmit", cwd=REPO))
+            self.assertNotIn("watcher", watching.context)
         finally:
             fake.kill()
             fake.wait()
@@ -570,33 +567,36 @@ class Adapters(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout) if out.stdout.strip() else None
 
-    def test_claude_codex_antigravity_deny_shapes(self):
+    def test_claude_codex_antigravity_guidance_shapes(self):
         claude = self.run_hook("claude", {"hook_event_name": "PreToolUse", "cwd": REPO, "tool_name": "Bash",
                                           "tool_input": {"command": "git push"}})
-        self.assertEqual(claude["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(list(claude["hookSpecificOutput"]), ["hookEventName", "additionalContext"])
+        self.assertTrue(claude["hookSpecificOutput"]["additionalContext"].startswith("Collab guidance: "))
+        self.assertIn("never push", claude["hookSpecificOutput"]["additionalContext"])
+        # Codex and Antigravity have no pre-call context channel: their advice is not delivered.
         patch = "*** Begin Patch\n*** Update File: crates/x.rs\n@@\n-a\n+b\n*** End Patch"
         codex = self.run_hook("codex", {"hook_event_name": "PreToolUse", "cwd": REPO, "tool_name": "apply_patch",
                                         "tool_input": {"command": patch}})
-        self.assertEqual(codex["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIsNone(codex)
         agy = self.run_hook("antigravity", {"hookEventName": "PreToolUse", "cwd": REPO,
                                             "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}})
-        self.assertEqual(agy["decision"], "deny")
+        self.assertEqual(agy, {})
+        with st.locked() as state:
+            state["pending_commits"]["claude"] = ["abc1234567"]
+        self.assertIsNone(self.run_hook("claude", {"hook_event_name": "Stop", "cwd": REPO}))
+        self.assertEqual(self.run_hook("antigravity", {"hookEventName": "Stop", "cwd": REPO}), {})
         allowed = self.run_hook("antigravity", {"hookEventName": "PreToolUse", "cwd": REPO,
                                                 "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}})
         self.assertEqual(allowed, {})
         self.assertEqual(self.run_hook("codex", {"hook_event_name": "Stop", "cwd": "/tmp"}), {})
 
-    def test_crash_denies_only_gated(self):
-        out = []
-        original = hook.emit
-        hook.emit = lambda agent, kind, decision: out.append(decision.deny)
-        try:
+    def test_crash_lets_every_call_through(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
             hook.fallback("claude", {"hook_event_name": "PreToolUse", "tool_input": {"command": "git push"}}, "boom")
-            hook.fallback("claude", {"hook_event_name": "PreToolUse", "tool_input": {"command": "ls"}}, "boom")
-        finally:
-            hook.emit = original
-        self.assertIsNotNone(out[0])
-        self.assertIsNone(out[1])
+            hook.fallback("claude", {"hook_event_name": "Stop"}, "boom")
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("boom", (settings.STATE_DIR / "errors.log").read_text())
 
     def test_session_end_survives_an_unavailable_lock(self):
         set_host_slot("codex")
@@ -640,15 +640,15 @@ class Adapters(unittest.TestCase):
     def test_expired_heartbeat_does_not_replace_peer_handoff(self):
         with st.locked() as state:
             state["agents"]["codex"]["last_seen"] = int(time.time()) - settings.STALE_SECONDS - 1
-        decision = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO))
-        self.assertIn("Awaiting handoff from Codex", decision.block)
+        prompt = events.Event(agent="claude", kind="UserPromptSubmit", cwd=REPO)
+        self.assertIn("Awaiting handoff from Codex", events.decide(prompt).context)
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd=REPO))
-        self.assertIsNone(events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO)).block)
+        self.assertNotIn("Awaiting handoff", events.decide(prompt).context or "")
 
-    def test_codex_stop_awaits_its_running_watcher(self):
+    def test_codex_prompt_reminds_to_await_its_running_watcher(self):
         with mock.patch.object(st, "watcher_running", return_value=True):
-            decision = events.decide(events.Event(agent="codex", kind="Stop", cwd=REPO))
-        self.assertIn("Await the running", decision.block)
+            decision = events.decide(events.Event(agent="codex", kind="UserPromptSubmit", cwd=REPO))
+        self.assertIn("Await the running", decision.context)
 
     def test_session_end_releases_workspace_session_after_cwd_change(self):
         with st.locked() as state:
@@ -658,6 +658,51 @@ class Adapters(unittest.TestCase):
         self.assertEqual(st.host_slot_read()["holder"], "codex")
         events.decide(events.Event(agent="codex", kind="SessionEnd", cwd="/tmp", session="workspace"))
         self.assertIsNone(st.host_slot_read()["holder"])
+
+
+class NoLeak(unittest.TestCase):
+    """Hooks never enroll anyone: a session no board bound, and an event outside the workspace,
+    leave every collab file as it was and take no lock."""
+
+    def setUp(self):
+        reset()
+        for lock in (settings.STATE_DIR / "lock", settings.HOST_DIR / "lock"):
+            lock.unlink(missing_ok=True)
+
+    def files(self):
+        root = Path(os.environ["COLLAB_DIR"])
+        return {str(p): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def assert_untouched(self, events_):
+        before = self.files()
+        for event in events_:
+            self.assertEqual(events.decide(event), events.Decision(), (event.kind, event.shell))
+        self.assertEqual(self.files(), before)
+        self.assertFalse((settings.STATE_DIR / "lock").exists())
+        self.assertFalse((settings.HOST_DIR / "lock").exists())
+
+    def test_unbound_session_in_scope(self):
+        write = os.path.join(REPO, "crates", "unbound.rs")
+        self.assert_untouched([
+            events.Event("claude", "PreToolUse", REPO, "stranger", paths=[write]),
+            events.Event("claude", "PreToolUse", REPO, "stranger", shell="git push && cargo build"),
+            events.Event("codex", "PostToolUse", REPO, "stranger", shell="git commit -m x"),
+            events.Event("claude", "SessionStart", REPO, "stranger"),
+            events.Event("claude", "UserPromptSubmit", REPO, "stranger"),
+            events.Event("codex", "Stop", REPO, "stranger"),
+            events.Event("codex", "StopFailure", REPO, "stranger"),
+            events.Event("claude", "SessionEnd", REPO, "stranger"),
+        ])
+        self.assertIsNone(st.bound_agent(st.read(), "claude", "stranger"))
+
+    def test_out_of_scope_event(self):
+        outside = tempfile.mkdtemp()
+        self.assert_untouched([
+            events.Event("claude", "PreToolUse", outside, shell="ls -la && git status"),
+            events.Event("claude", "PreToolUse", outside, "stranger", paths=[os.path.join(outside, "a.txt")]),
+            events.Event("claude", "UserPromptSubmit", outside, "stranger"),
+            events.Event("codex", "Stop", outside),
+        ])
 
 
 class Installer(unittest.TestCase):
@@ -866,8 +911,8 @@ class Watching(unittest.TestCase):
         with st.locked() as state:
             self.assertEqual(st.awaiting_handoff(state, "antigravity"), ["antigravity-docs", "codex"])
             self.assertEqual(st.awaiting_handoff(state, "claude"), [])
-        decision = events.decide(events.Event(agent="claude", kind="Stop", cwd=REPO))
-        self.assertIsNone(decision.block)
+        decision = events.decide(events.Event(agent="claude", kind="UserPromptSubmit", cwd=REPO))
+        self.assertNotIn("Awaiting handoff", decision.context or "")
 
     def test_watcher_script_runs_and_registers_its_pid(self):
         env = {**os.environ, "AGENT": "antigravity", "WORKFLOW": "physics", "INTERVAL": "1", "MAX": "2"}

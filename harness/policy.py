@@ -1,7 +1,8 @@
-"""What the rules allow: file writes and shell commands (git, gh, builds, kills, the harness).
+"""What the rules say about file writes and shell commands (git, gh, builds, kills, the harness).
 
-Judgement over the state; the caller holds the state lock and passes the state in. Every refusal
-says which rule it applies and, where there is one, the command that fixes it.
+Judgement over the state; the caller holds the state lock and passes the state in. Nothing here
+refuses a call: each reason is advice that says which rule it applies and, where there is one, the
+command that fixes it.
 """
 import ast
 import glob
@@ -152,7 +153,7 @@ class Context:
     def __init__(self, state, agent, command, in_scope):
         self.state, self.agent, self.command, self.in_scope = state, agent, command, in_scope
         self.notes, self.cache, self.links = [], {}, {}
-        self.heads = {}  # commit heads to record, only if the whole call is allowed
+        self.heads = {}  # commit heads to record once the whole call is judged
 
     def cached(self, key, compute):
         if key not in self.cache:
@@ -161,8 +162,9 @@ class Context:
 
 
 def judge_shell(state, agent, command, cwd, notes, in_scope=True, heads=None):
-    """heads: the outer call's pending commit heads, when this judges a nested command (a git
-    `!` alias); only the outermost call records heads, once its whole verdict is known."""
+    """The rules this command touches, as advice; the call runs either way. heads: the outer
+    call's pending commit heads, when this judges a nested command (a git `!` alias); only the
+    outermost call records them."""
     ctx = Context(state, agent, command, in_scope)
     if heads is not None:
         ctx.heads = heads
@@ -179,14 +181,23 @@ def judge_shell(state, agent, command, cwd, notes, in_scope=True, heads=None):
     for segment in segments:
         reasons += judge_segment(ctx, segment)
     gated = [g for g in (gated_segment(ctx, s) for s in segments) if g]
-    if gated and in_scope and not reasons:
+    if gated and in_scope:
         reasons += judge_slot(ctx, gated, segments)
-    if heads is None and ctx.heads and not reasons:
-        # A denied call never runs, so its PostToolUse never consumes a head recorded for it;
-        # a stale head would later pin another agent's commits on this one.
+    if heads is None and ctx.heads:
+        # Advised calls run too, so their commits are recorded for the announcement reminder.
         state["heads"].setdefault(agent, {}).update(ctx.heads)
     notes += ctx.notes
     return list(dict.fromkeys(reasons))
+
+
+def reaches_scope(command, cwd):
+    """Whether a command run outside the scope roots acts on them or names a protected path."""
+    if mentions_protected(command):
+        return True
+    try:
+        return any(segment_in_scope(s) for s in shell.parse(command, cwd))
+    except shell.Unparsed:
+        return False
 
 
 def segment_in_scope(seg):

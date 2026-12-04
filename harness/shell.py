@@ -5,7 +5,7 @@ redirects with fd numbers, heredocs and here-strings, $(...), backticks, <(...) 
 variables. On top of it, simple commands with their env prefixes, redirects, stdin source and
 `cd` tracking, with wrappers (env, timeout, xargs, nohup, ...) unwrapped and inline scripts
 (bash -c, eval, find -exec, env -S, watch, ...) parsed in turn. What cannot be known statically
-(a program held in a variable, a shell reading a pipe) is flagged `opaque`; the policy refuses
+(a program held in a variable, a shell reading a pipe) is flagged `opaque`; the policy advises against
 gated work it cannot see.
 """
 import os
