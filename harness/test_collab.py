@@ -291,6 +291,16 @@ class Git(unittest.TestCase):
     def setUp(self):
         reset()
 
+    def test_denied_call_records_no_commit_head(self):
+        if not policy.run(["git", "rev-parse", "HEAD"], cwd=REPO):
+            subprocess.run(["git", "-C", REPO, "-c", "user.name=t", "-c", "user.email=t@t", "-c",
+                            "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        with st.locked() as state:
+            self.assertTrue(policy.judge_shell(state, "claude", "git commit -m a && git push", REPO, []))
+            self.assertFalse(state["heads"].get("claude"))
+            self.assertFalse(policy.judge_shell(state, "claude", "git commit -m a", REPO, []))
+            self.assertTrue(state["heads"].get("claude"))
+
     def test_push_forms_are_refused(self):
         for command in ["git push", "git -C . push origin main", "/usr/bin/git push", "git -c x=y push",
                         "cd .. && git -C hl2-rs push", "bash -c 'git push'", "eval git push",

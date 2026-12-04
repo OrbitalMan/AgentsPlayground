@@ -152,6 +152,7 @@ class Context:
     def __init__(self, state, agent, command, in_scope):
         self.state, self.agent, self.command, self.in_scope = state, agent, command, in_scope
         self.notes, self.cache, self.links = [], {}, {}
+        self.heads = {}  # commit heads to record, only if the whole call is allowed
 
     def cached(self, key, compute):
         if key not in self.cache:
@@ -176,6 +177,10 @@ def judge_shell(state, agent, command, cwd, notes, in_scope=True):
     gated = [g for g in (gated_segment(ctx, s) for s in segments) if g]
     if gated and in_scope and not reasons:
         reasons += judge_slot(ctx, gated, segments)
+    if ctx.heads and not reasons:
+        # A denied call never runs, so its PostToolUse never consumes a head recorded for it;
+        # a stale head would later pin another agent's commits on this one.
+        state["heads"].setdefault(agent, {}).update(ctx.heads)
     notes += ctx.notes
     return list(dict.fromkeys(reasons))
 
@@ -696,7 +701,7 @@ def judge_git(ctx, seg, depth=0):
         top = run(["git", "rev-parse", "--show-toplevel"], cwd=existing_dir(gcwd))
         head = run(["git", "rev-parse", "HEAD"], cwd=existing_dir(gcwd))
         if top and head:
-            ctx.state["heads"].setdefault(ctx.agent, {})[top] = head
+            ctx.heads[top] = head
     return reasons
 
 
