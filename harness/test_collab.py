@@ -250,6 +250,49 @@ class Usage(unittest.TestCase):
         lead = events.decide(events.Event("claude", "PreToolUse", outside, "s1", shell=command))
         self.assertIsNone(lead.deny)
 
+    def test_busy_host_lock_writes_no_handoff(self):
+        import fcntl
+        set_host_slot("claude")
+        with st.locked() as state:
+            st.append(state, "claude", "STATUS", "a", "one")
+        before = st.log_path("claude").read_text()
+        with open(settings.HOST_DIR / "lock", "a") as lock, mock.patch.object(settings, "LOCK_TIMEOUT", 0.2):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(TimeoutError):
+                with st.locked() as state:
+                    st.end_session(state, "claude", "done", automatic=False)
+        self.assertEqual(st.log_path("claude").read_text(), before)
+        with st.locked() as state:
+            st.end_session(state, "claude", "done", automatic=False)
+        self.assertIsNone(st.host_slot_read()["holder"])
+
+    def test_quiet_live_session_is_not_ended_by_another(self):
+        with st.locked() as state:
+            state["agents"]["codex"].update(status="active", session="s1", pid=os.getpid(), last_seen=0)
+            state.setdefault("sessions", {})["codex:s1"] = "codex"
+            with self.assertRaises(st.Refused):
+                st.resolve_session_agent(state, "codex", "s2", preferred="codex")
+            self.assertEqual(state["agents"]["codex"]["status"], "active")
+
+    def test_reused_launcher_pid_is_not_a_launcher(self):
+        other = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(other.kill)
+        with st.locked() as state:
+            state["agents"]["codex"].update(status="active", launcher_pid=other.pid, last_seen=0)
+            self.assertFalse(st.alive(state, "codex"))
+
+    def test_out_of_scope_prompt_cancels_signoff(self):
+        with st.locked() as state:
+            state["agents"]["codex"].update(status="active", session="s-codex")
+            state.setdefault("sessions", {})["codex:s-codex"] = "codex"
+            st.end_session(state, "codex", "done", automatic=False)
+        events.decide(events.Event("codex", "UserPromptSubmit", tempfile.mkdtemp(), "s-codex"))
+        self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
+
+    def test_unbound_tag_is_never_a_participant(self):
+        self.assertFalse(settings.valid_agent("claude-" + settings.UNBOUND_TAG))
+        self.assertTrue(settings.valid_agent("claude-2"))
+
     def test_refused_signoff_keeps_the_build_slot(self):
         set_host_slot("claude")
         with st.locked() as state:
@@ -299,6 +342,16 @@ class Shell(unittest.TestCase):
 class Git(unittest.TestCase):
     def setUp(self):
         reset()
+
+    def test_denied_alias_call_records_no_commit_head(self):
+        if not policy.run(["git", "rev-parse", "HEAD"], cwd=REPO):
+            subprocess.run(["git", "-C", REPO, "-c", "user.name=t", "-c", "user.email=t@t", "-c",
+                            "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        subprocess.run(["git", "-C", REPO, "config", "alias.ci", "!git commit"], check=True)
+        self.addCleanup(subprocess.run, ["git", "-C", REPO, "config", "--unset", "alias.ci"])
+        with st.locked() as state:
+            self.assertTrue(policy.judge_shell(state, "claude-2", "git ci -m x && git checkout -b q", REPO, []))
+            self.assertFalse(state["heads"].get("claude-2"))
 
     def test_denied_call_records_no_commit_head(self):
         if not policy.run(["git", "rev-parse", "HEAD"], cwd=REPO):
@@ -826,6 +879,14 @@ class Watching(unittest.TestCase):
         bad = subprocess.run(["bash", str(settings.WATCHER)], env={**env, "AGENT": "bogus"},
                              text=True, capture_output=True)
         self.assertEqual(bad.returncode, 2)
+
+    def test_watcher_max_counts_full_intervals(self):
+        env = {**os.environ, "AGENT": "codex", "INTERVAL": "1", "MAX": "2"}
+        began = time.monotonic()
+        result = subprocess.run(["bash", str(settings.WATCHER)], env=env, text=True,
+                                capture_output=True, timeout=60)
+        self.assertIn("No collaboration changes in 2 seconds", result.stdout, result.stderr)
+        self.assertGreaterEqual(time.monotonic() - began, 2)
 
     def test_watcher_does_not_wake_on_unreadable_state(self):
         env = {**os.environ, "AGENT": "codex", "INTERVAL": "1", "MAX": "4", "FAIL_LIMIT": "3"}

@@ -160,8 +160,12 @@ class Context:
         return self.cache[key]
 
 
-def judge_shell(state, agent, command, cwd, notes, in_scope=True):
+def judge_shell(state, agent, command, cwd, notes, in_scope=True, heads=None):
+    """heads: the outer call's pending commit heads, when this judges a nested command (a git
+    `!` alias); only the outermost call records heads, once its whole verdict is known."""
     ctx = Context(state, agent, command, in_scope)
+    if heads is not None:
+        ctx.heads = heads
     try:
         segments = shell.parse(command, cwd)
     except shell.Unparsed as error:
@@ -177,7 +181,7 @@ def judge_shell(state, agent, command, cwd, notes, in_scope=True):
     gated = [g for g in (gated_segment(ctx, s) for s in segments) if g]
     if gated and in_scope and not reasons:
         reasons += judge_slot(ctx, gated, segments)
-    if ctx.heads and not reasons:
+    if heads is None and ctx.heads and not reasons:
         # A denied call never runs, so its PostToolUse never consumes a head recorded for it;
         # a stale head would later pin another agent's commits on this one.
         state["heads"].setdefault(agent, {}).update(ctx.heads)
@@ -674,7 +678,7 @@ def judge_git(ctx, seg, depth=0):
         if alias:
             if alias.startswith("!"):
                 return reasons + judge_shell(ctx.state, ctx.agent, alias[1:] + " " + " ".join(shlex.quote(r) for r in rest),
-                                             gcwd, ctx.notes, ctx.in_scope)
+                                             gcwd, ctx.notes, ctx.in_scope, heads=ctx.heads)
             try:
                 expanded = shlex.split(alias)
             except ValueError:

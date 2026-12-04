@@ -40,8 +40,13 @@ WORKFLOW_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
+# The tag hooks use for an out-of-scope session no board knows; never a participant of its own.
+UNBOUND_TAG = "unbound"
+
+
 def valid_agent(agent):
-    return bool(isinstance(agent, str) and PARTICIPANT_RE.fullmatch(agent))
+    match = PARTICIPANT_RE.fullmatch(agent) if isinstance(agent, str) else None
+    return bool(match and match.group("tag") != UNBOUND_TAG)
 
 
 def platform_of(agent):

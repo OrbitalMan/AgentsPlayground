@@ -145,15 +145,22 @@ def lead_session(args, board, cwd, executable, directory):
         status = run_opencode(executable, args, cwd, env)
         return status
     finally:
+        message = None
         with settings.board_scope(board), st.locked() as state:
             info = state["agents"].get(args.agent, {})
             if info.get("status") == "active" and info.get("session") == session:
                 reason = "OpenCode exited" if status == 0 else "OpenCode run failed or stopped"
                 # automatic_end still releases the role when the log was changed outside the CLI.
-                header = st.automatic_end(state, args.agent, reason)
+                message = st.automatic_end(state, args.agent, reason) or (
+                    f"OpenCode lead: signed off ({reason}); its log was changed outside the CLI, "
+                    "so no HANDOFF entry was written")
                 info.pop("launcher_pid", None)
-                print(header or f"OpenCode lead: signed off ({reason}); its log was changed outside "
-                      "the CLI, so no HANDOFF entry was written", file=sys.stderr)
+        # Reported after the state is saved: after a hang-up stderr may be gone.
+        if message:
+            try:
+                print(message, file=sys.stderr)
+            except OSError:
+                pass
 
 
 def main():
@@ -183,6 +190,8 @@ def main():
 
 if __name__ == "__main__":
     # Closing the terminal (SIGHUP) or a kill (SIGTERM) runs the sign-off like Ctrl-C does.
+    # A launcher started under nohup keeps ignoring hang-ups.
     for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, signal.default_int_handler)
+        if signal.getsignal(signum) is not signal.SIG_IGN:
+            signal.signal(signum, signal.default_int_handler)
     sys.exit(main())

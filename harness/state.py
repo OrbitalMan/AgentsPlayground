@@ -245,13 +245,7 @@ def alive(state, agent, at=None):
     launcher = info.get("launcher_pid")
     if launcher:
         # A launcher (opencode_lead.py) holds the session exactly as long as its process lives.
-        try:
-            os.kill(launcher, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except OSError:
-            return True
+        return launcher_running(launcher)
     pid = info.get("pid")
     if pid:
         try:
@@ -356,7 +350,7 @@ def resolve_session_agent(state, platform, session, preferred=None, allocate=Fal
         if settings.platform_of(preferred) != platform:
             raise Refused(f"{preferred} does not belong to platform {platform}")
         info = state["agents"].get(preferred, {})
-        if session_conflicts(info, session) and not alive(state, preferred):
+        if session_conflicts(info, session) and session_gone(state, preferred):
             # The previous session is gone without signing off (a killed launcher, a closed
             # terminal): end it on its behalf so this participant can start again.
             automatic_end(state, preferred, "previous session gone without signing off")
@@ -406,6 +400,44 @@ def heartbeat(state, agent, session=None, workflow=None):
 
 def role(state, agent):
     return "lead" if state["lead"] == agent else "helper"
+
+
+def process_running(pid, marker):
+    """pid is alive and its command line names marker (a reused pid does not count)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True  # the process is alive; its command line cannot be read here (a sandbox)
+    return marker in out
+
+
+def launcher_running(pid):
+    return process_running(pid, "opencode_lead.py")
+
+
+def session_gone(state, agent):
+    """Positive evidence that the agent's recorded session ended without signing off: its
+    launcher or agent process is gone and no watcher of its runs. Staleness alone is not enough."""
+    info = state["agents"].get(agent, {})
+    if info.get("launcher_pid"):
+        return not launcher_running(info["launcher_pid"])
+    pid = info.get("pid")
+    if not pid or watcher_running(agent):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def watcher_running(agent):
@@ -542,9 +574,17 @@ def end_session(state, agent, reason, automatic, recipient=None, lead_to=None):
     if pending:
         lines.append("Commits not announced: " + ", ".join(pending) + ".")
     subject = f"session ended ({'automatic: ' if automatic else ''}{reason})"
-    header = append(state, agent, "HANDOFF", subject, (reason_body(automatic) + "\n\n" + "\n".join(lines)).strip())
+    body = (reason_body(automatic) + "\n\n" + "\n".join(lines)).strip()
     if holds_slot:
-        release_host_slot(settings.BOARD, agent)
+        # The host lock is taken before the HANDOFF is written: a busy lock fails with nothing
+        # written, and a refused append leaves the slot as it was.
+        with host_slot_locked() as host:
+            header = append(state, agent, "HANDOFF", subject, body)
+            if slot_held_by(host, settings.BOARD, agent):
+                host["board"] = None
+                host["holder"] = None
+    else:
+        header = append(state, agent, "HANDOFF", subject, body)
     transfer_work(state, agent, recipient)
     if lead_to and was_lead:
         state["lead"] = lead_to

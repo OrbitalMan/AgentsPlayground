@@ -48,18 +48,15 @@ snapshot() {
   return 1
 }
 
-start=""
+# The first snapshot is retried until it reads (snapshot stops the watcher after FAIL_LIMIT).
+until snapshot; do sleep "$interval"; done
+start="$snap"
 for ((check=0; check<max; check++)); do
-  if [[ -z "$start" ]]; then
-    if snapshot; then start="$snap"; fi
-  else
-    sleep "$interval"
-    if snapshot && [[ "$snap" != "$start" ]]; then
-      echo 'Collaboration changed.'
-      cli watch-report || true
-      exit 0
-    fi
+  sleep "$interval"
+  if snapshot && [[ "$snap" != "$start" ]]; then
+    echo 'Collaboration changed.'
+    cli watch-report || true
+    exit 0
   fi
-  [[ -n "$start" ]] || sleep "$interval"
 done
 printf 'No collaboration changes in %s seconds.\n' "$((interval * max))"

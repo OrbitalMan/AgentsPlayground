@@ -112,27 +112,26 @@ def decide(event):
                     return Decision()
                 event.agent = bound
         elif event.session:
-            event.agent = bound_anywhere(event) or f"{settings.platform_of(event.agent)}-{UNBOUND_TAG}"
+            if event.kind in RETURN_KINDS:
+                revive_everywhere(event)
+            # Judged as this board's participant for the session; a session this board does not
+            # know is a non-participant that never holds the lead, a claim or the slot, never the
+            # bare platform name (which may be the lead) or a name borrowed from another board.
+            platform = settings.platform_of(event.agent)
+            event.agent = (st.bound_agent(st.read(), platform, event.session)
+                           or f"{platform}-{settings.UNBOUND_TAG}")
         return decide_on_board(event)
 
 
-# An out-of-scope event from a session no board knows is judged as a participant that can never
-# hold the lead, a claim or the slot, never as the bare platform name (which may be the lead).
-UNBOUND_TAG = "unbound"
-
-
-def bound_anywhere(event):
-    """The participant this session is bound to, on the event's board first, then on any board."""
+def revive_everywhere(event):
+    """A new prompt or session start cancels this session's sign-off on every board, even when
+    the prompt itself happens outside the scope roots."""
     platform = settings.platform_of(event.agent)
-    agent = st.bound_agent(st.read(), platform, event.session)
-    if agent:
-        return agent
     for candidate in settings.BOARDS.values():
-        with settings.board_scope(candidate):
-            agent = st.bound_agent(st.read(), platform, event.session)
-            if agent:
-                return agent
-    return None
+        with settings.board_scope(candidate), st.locked() as state:
+            agent = st.bound_agent(state, platform, event.session)
+            if agent and state["agents"].get(agent, {}).get("status") == "ended":
+                touch(state, Event(agent=agent, kind=event.kind, session=event.session), force=True)
 
 
 def decide_on_board(event):

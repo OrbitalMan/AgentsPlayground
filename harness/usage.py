@@ -97,7 +97,10 @@ def handoff_everywhere(agent, session, values):
     handed = False
     for board in settings.BOARDS.values():
         with settings.board_scope(board):
-            handed = handoff(agent, session, values) or handed
+            try:
+                handed = handoff(agent, session, values) or handed
+            except (OSError, TimeoutError, st.Corrupt):
+                continue  # one unreadable board does not stop the handoff on the others
     return handed
 
 
