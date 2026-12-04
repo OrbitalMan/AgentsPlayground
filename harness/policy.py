@@ -1091,6 +1091,9 @@ def script_gated(path, depth=0, seen=None):
         return _SCRIPT_CACHE[path]
     seen = seen or set()
     seen.add(path)
+    # Opening a FIFO, /dev/stdin or another device would block the hook; only regular files are read.
+    if not os.path.isfile(path):
+        return False
     try:
         with open(path, "r", errors="replace") as handle:
             text = code_text(path, handle.read(512 * 1024))

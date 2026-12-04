@@ -310,6 +310,22 @@ class Table(unittest.TestCase):
         with self.assertRaises(st.Corrupt):
             decide("claude", "git push", None)
 
+    def test_fifo_script_does_not_block_the_hook(self):
+        import policy
+        import signal
+        fifo = os.path.join(FIXTURE.name, "pipe.sh")
+        os.mkfifo(fifo)
+
+        def stuck(*_):
+            self.fail("script_gated blocked on a FIFO")  # not an OSError, which script_gated swallows
+        previous = signal.signal(signal.SIGALRM, stuck)
+        signal.alarm(5)
+        try:
+            self.assertFalse(policy.script_gated(fifo))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
 
 if __name__ == "__main__":
     unittest.main()
