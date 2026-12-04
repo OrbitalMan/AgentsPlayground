@@ -413,6 +413,10 @@ def main():
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1
+    except (TimeoutError, st.Corrupt) as error:
+        # Distinct from a refusal: nothing was decided, the state could not be read; retry later.
+        print(f"unavailable: {error}", file=sys.stderr)
+        return 3
     if action in ("start", "status"):
         result = settings.with_local_worker_guide(result)
     print(result)

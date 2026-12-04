@@ -808,6 +808,18 @@ class Watching(unittest.TestCase):
                              text=True, capture_output=True)
         self.assertEqual(bad.returncode, 2)
 
+    def test_watcher_does_not_wake_on_unreadable_state(self):
+        env = {**os.environ, "AGENT": "codex", "INTERVAL": "1", "MAX": "4", "FAIL_LIMIT": "3"}
+        start = subprocess.Popen(["bash", str(settings.WATCHER)], env=env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(0.5)  # let it take its first snapshot, then make every later one fail
+        (settings.STATE_DIR / "state.json").write_text("{broken")
+        (settings.STATE_DIR / "state.bak").write_text("{broken")
+        out, err = start.communicate(timeout=60)
+        self.assertNotIn("Collaboration changed", out)
+        self.assertEqual(start.returncode, 3, err)
+        self.assertIn("could not be read", err)
+
 
 if __name__ == "__main__":
     unittest.main()

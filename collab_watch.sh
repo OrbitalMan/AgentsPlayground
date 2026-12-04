@@ -35,13 +35,31 @@ pidfile="$state_dir/watch-$agent.pid"
 echo "$$" > "$pidfile"
 trap 'if [[ "$(cat "$pidfile" 2>/dev/null)" == "$$" ]]; then rm -f "$pidfile"; fi' EXIT
 
-start="$(cli watch-snapshot)"
-for ((check=0; check<max; check++)); do
-  sleep "$interval"
-  if [[ "$(cli watch-snapshot)" != "$start" ]]; then
-    echo 'Collaboration changed.'
-    cli watch-report
-    exit 0
+# A snapshot that fails (state lock timeout, corrupt state) is not a change: skip that check, and
+# report a persistent failure instead of waking falsely or exiting silently.
+failures=0
+snapshot() {
+  if snap="$(cli watch-snapshot)"; then failures=0; return 0; fi
+  failures=$((failures + 1))
+  if ((failures >= ${FAIL_LIMIT:-30})); then
+    echo "Watcher stopped: the collab state could not be read $failures times in a row (see stderr)." >&2
+    exit 3
   fi
+  return 1
+}
+
+start=""
+for ((check=0; check<max; check++)); do
+  if [[ -z "$start" ]]; then
+    if snapshot; then start="$snap"; fi
+  else
+    sleep "$interval"
+    if snapshot && [[ "$snap" != "$start" ]]; then
+      echo 'Collaboration changed.'
+      cli watch-report || true
+      exit 0
+    fi
+  fi
+  [[ -n "$start" ]] || sleep "$interval"
 done
 printf 'No collaboration changes in %s seconds.\n' "$((interval * max))"
