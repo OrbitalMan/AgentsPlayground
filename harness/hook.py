@@ -12,10 +12,22 @@ import re
 import sys
 import time
 import traceback
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import settings  # noqa: E402
+# A broken registry (collab.local.json) must reach the fallback below, not escape as an import
+# error that the agent treats as a non-blocking hook failure.
+try:
+    import settings  # noqa: E402
+    SETTINGS_ERROR = None
+except Exception:  # noqa: BLE001 - the fallback decides
+    settings = None
+    SETTINGS_ERROR = traceback.format_exc()
+
+KNOWN_AGENTS = ("claude", "codex", "antigravity")
+ERROR_LOG = os.path.join(os.environ.get("COLLAB_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "collab-logs"), "hook-errors.log")
 
 # What a broken checker still refuses. Harness paths are left out so the lead can fix the checker.
 GATED = re.compile(r"\bgit\b|\bgh\b|--no-verify|hookspath|\bcargo\b|build-bevy|launch-bevy|replays|"
@@ -141,18 +153,18 @@ def emit(agent, kind, decision):
 def fallback(agent, data, error):
     """The checker broke: deny what is gated, allow the rest, record the error."""
     try:
-        settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(settings.STATE_DIR / "errors.log", "a") as log:
+        path = settings.STATE_DIR / "errors.log" if settings else ERROR_LOG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as log:
             log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {agent}: {error}\n")
     except OSError:
         pass
-    import events
     kind = data.get("hook_event_name") or data.get("hookEventName") or ""
     text = json.dumps(data.get("tool_input") or (data.get("toolCall") or {}).get("args") or {})
     deny = None
     if kind == "PreToolUse" and GATED.search(text):
         deny = f"Collab hook error ({error.splitlines()[-1][:200]}); gated command refused until it is fixed."
-    emit(agent, kind, events.Decision(deny=deny))
+    emit(agent, kind, SimpleNamespace(deny=deny, block=None, context=None))
 
 
 def main():
@@ -162,7 +174,10 @@ def main():
         data = json.loads(raw) if raw.strip() else {}
     except ValueError:
         data = {}
-    if agent not in settings.AGENTS:
+    if agent not in (settings.AGENTS if settings else KNOWN_AGENTS):
+        return
+    if settings is None:
+        fallback(agent, data, SETTINGS_ERROR)
         return
     try:
         import events

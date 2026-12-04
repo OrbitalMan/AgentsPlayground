@@ -310,6 +310,25 @@ class Table(unittest.TestCase):
         with self.assertRaises(st.Corrupt):
             decide("claude", "git push", None)
 
+    def test_broken_registry_still_denies_gated_commands(self):
+        import json
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as scratch:
+            config = os.path.join(scratch, "collab.local.json")
+            with open(config, "w") as handle:
+                json.dump({"boards": {"a": {"repo": "hl2-rs"}}, "default_board": "zz"}, handle)
+            env = {**os.environ, "AGENT": "claude", "COLLAB_CONFIG": config, "COLLAB_DIR": scratch}
+            payload = json.dumps({"hook_event_name": "PreToolUse", "cwd": scratch, "tool_name": "Bash",
+                                  "tool_input": {"command": "git push origin main"}})
+            hook_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py")
+            out = subprocess.run([sys.executable, hook_py], env=env, input=payload,
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            decision = json.loads(out.stdout)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "deny")
+            self.assertTrue(os.path.exists(os.path.join(scratch, "hook-errors.log")))
+
     def test_fifo_script_does_not_block_the_hook(self):
         import policy
         import signal
