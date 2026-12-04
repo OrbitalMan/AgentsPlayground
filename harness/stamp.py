@@ -6,6 +6,7 @@
                  not change meanwhile
   ACTION=check   (pre-commit, agents only) every staged non-doc file must be exactly what was
                  validated, on the same HEAD
+  ACTION=where   prints the checkout these act on: the caller's, else the board's primary one
 
 A fingerprint is HEAD plus the blob of every non-doc file that differs from HEAD.
 """
@@ -129,6 +130,9 @@ def main():
         return 0
     if action == "check":
         return check(checkout)
+    if action == "where":
+        print(checkout)
+        return 0
     print(__doc__, file=sys.stderr)
     return 2
 

@@ -76,6 +76,11 @@ class MultiBoard(unittest.TestCase):
         self.assertEqual(settings.checkout_for(wrong)[1].name, "b")
         self.assertEqual(settings.resolve_board(paths=[str(wrong)]).name, "b")
 
+    def test_stamp_names_the_checkout_it_stamps(self):
+        where = lambda cwd: self.ok(self.script(cwd, "stamp.py", ACTION="where", BOARD="")).strip()
+        self.assertEqual(where(self.worktree), str(self.worktree))
+        self.assertEqual(where(self.b), str(self.b))
+
     def test_registered_worktrees_share_claims_and_git_hooks(self):
         path = str(self.worktree / "shared.py")
         self.ok(self.cli(self.worktree, "codex", "claim", PATHS=path))
