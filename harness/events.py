@@ -111,7 +111,28 @@ def decide(event):
                 if not bound:
                     return Decision()
                 event.agent = bound
+        elif event.session:
+            event.agent = bound_anywhere(event) or f"{settings.platform_of(event.agent)}-{UNBOUND_TAG}"
         return decide_on_board(event)
+
+
+# An out-of-scope event from a session no board knows is judged as a participant that can never
+# hold the lead, a claim or the slot, never as the bare platform name (which may be the lead).
+UNBOUND_TAG = "unbound"
+
+
+def bound_anywhere(event):
+    """The participant this session is bound to, on the event's board first, then on any board."""
+    platform = settings.platform_of(event.agent)
+    agent = st.bound_agent(st.read(), platform, event.session)
+    if agent:
+        return agent
+    for candidate in settings.BOARDS.values():
+        with settings.board_scope(candidate):
+            agent = st.bound_agent(st.read(), platform, event.session)
+            if agent:
+                return agent
+    return None
 
 
 def decide_on_board(event):

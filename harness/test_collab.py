@@ -226,6 +226,21 @@ class Usage(unittest.TestCase):
         events.decide(events.Event("codex", "UserPromptSubmit", REPO, "s-codex"))
         self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
 
+    def test_out_of_scope_session_keeps_its_own_identity(self):
+        with st.locked() as state:
+            state["lead"] = "claude"
+            state["agents"]["claude"].update(status="active", session="s1")
+            state["agents"]["claude-2"] = {"status": "active", "session": "s2", "workflow": "default"}
+            state.setdefault("sessions", {}).update({"claude:s1": "claude", "claude:s2": "claude-2"})
+            state["acks"]["claude-2"] = state["acks"].get("claude", 0)
+        outside = tempfile.mkdtemp()
+        command = f"git -C {shlex.quote(REPO)} checkout -b x"
+        for session in ("s2", "never-bound"):
+            decision = events.decide(events.Event("claude", "PreToolUse", outside, session, shell=command))
+            self.assertIn("lead", decision.deny or "", session)
+        lead = events.decide(events.Event("claude", "PreToolUse", outside, "s1", shell=command))
+        self.assertIsNone(lead.deny)
+
     def test_refused_signoff_keeps_the_build_slot(self):
         set_host_slot("claude")
         with st.locked() as state:
