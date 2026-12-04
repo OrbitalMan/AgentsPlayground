@@ -513,9 +513,12 @@ def git(*args, cwd=None):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def end_session(state, agent, reason, automatic, recipient=None):
+def end_session(state, agent, reason, automatic, recipient=None, lead_to=None):
     """Rule 1.6: the session-end HANDOFF. Releases this participant's host build slot, gives up
-    its lead if held, and keeps claims for the lead unless a recipient is provided."""
+    its lead if held, and keeps claims for the lead unless a recipient is provided. lead_to hands
+    only the lead to another participant (LEAD_TO=); recipient takes both lead and claims."""
+    lead_to = lead_to or recipient
+    was_lead = state["lead"] == agent
     lines = []
     # The slot is released only after the HANDOFF is written: a refused append (a log changed
     # outside the CLI) must leave the agent holding everything it held.
@@ -530,7 +533,7 @@ def end_session(state, agent, reason, automatic, recipient=None):
         else:
             lines.append("Build slot: free.")
     if state["lead"] == agent:
-        lines.append(f"Lead: transferred to {recipient}." if recipient else
+        lines.append(f"Lead: transferred to {lead_to}." if lead_to else
                      "Lead: given up; the next active agent takes it with ACTION=lead OP=take.")
     held = [path for path, holder in state["claims"].items() if holder == agent]
     claim_label = f"Claims transferred to {recipient}" if recipient and held else "Files still claimed"
@@ -543,6 +546,8 @@ def end_session(state, agent, reason, automatic, recipient=None):
     if holds_slot:
         release_host_slot(settings.BOARD, agent)
     transfer_work(state, agent, recipient)
+    if lead_to and was_lead:
+        state["lead"] = lead_to
     info = state["agents"].setdefault(agent, {})
     info["status"] = "ended"
     platform = settings.platform_of(agent)

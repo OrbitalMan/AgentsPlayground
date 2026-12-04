@@ -91,6 +91,16 @@ def handoff(agent, session, values):
         return True
 
 
+def handoff_everywhere(agent, session, values):
+    """handoff() on every board, since one session can be bound on several; handoff() itself
+    skips boards where it is not."""
+    handed = False
+    for board in settings.BOARDS.values():
+        with settings.board_scope(board):
+            handed = handoff(agent, session, values) or handed
+    return handed
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -115,7 +125,7 @@ def main():
             with settings.board_scope(board):
                 _, repo_board = settings.checkout_for(cwd)
                 in_scope = repo_board == board or any(policy.under(cwd, root) for root in settings.SCOPE_ROOTS)
-                if in_scope and handoff("claude", data.get("session_id"), values):
+                if in_scope and handoff_everywhere("claude", data.get("session_id"), values):
                     print("Collab handoff recorded")
     except (OSError, ValueError, TimeoutError, st.Corrupt):
         pass

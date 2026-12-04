@@ -76,6 +76,19 @@ class MultiBoard(unittest.TestCase):
         self.assertEqual(settings.checkout_for(wrong)[1].name, "b")
         self.assertEqual(settings.resolve_board(paths=[str(wrong)]).name, "b")
 
+    def test_quota_handoff_covers_every_board_the_session_is_on(self):
+        import time
+        import usage
+        for name in ("a", "b"):
+            with settings.board_scope(name), state.locked() as info:
+                info["agents"].setdefault("claude", {}).update(status="active", session="sx", workflow="default")
+                info.setdefault("sessions", {})["claude:sx"] = "claude"
+        values = {"five_hour": {"used_percentage": 95, "resets_at": int(time.time()) + 3600}}
+        self.assertTrue(usage.handoff_everywhere("claude", "sx", values))
+        for name in ("a", "b"):
+            with settings.board_scope(name):
+                self.assertEqual(state.read()["agents"]["claude"]["status"], "ended", name)
+
     def test_stamp_names_the_checkout_it_stamps(self):
         where = lambda cwd: self.ok(self.script(cwd, "stamp.py", ACTION="where", BOARD="")).strip()
         self.assertEqual(where(self.worktree), str(self.worktree))

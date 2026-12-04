@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +53,9 @@ class OpenCodeLead(unittest.TestCase):
             self.assertEqual(config["provider"]["collab-local"]["options"]["baseURL"],
                              "http://127.0.0.1:11434/v1")
             self.assertNotIn("OWNER", env)
+            allowed = json.loads(env["OPENCODE_PERMISSION"])["bash"]
+            cli = shlex.join(["python3", str(settings.CLI)])
+            self.assertEqual(allowed[f"ACTION=ack {cli}"], "allow")
             identity = {"COLLAB_OPENCODE_SESSION": env["COLLAB_OPENCODE_SESSION"]}
             shell_tool = subprocess.run(
                 [config["shell"], "-c", f"ACTION=status {sys.executable} '{settings.CLI}'"],

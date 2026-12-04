@@ -138,7 +138,7 @@ def bound_anywhere(event):
 def decide_on_board(event):
     if settings.platform_of(event.agent) == "codex" and event.kind in ("PostToolUse", "Stop", "UserPromptSubmit") and in_scope(event):
         try:
-            usage.handoff(event.agent, event.session, usage.codex_limits(event.transcript))
+            usage.handoff_everywhere(event.agent, event.session, usage.codex_limits(event.transcript))
         except (OSError, TimeoutError, st.Corrupt):
             pass
     if event.kind == "PreToolUse":

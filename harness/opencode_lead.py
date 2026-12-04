@@ -67,7 +67,7 @@ def launch_env(args, board, session, directory):
     shell.chmod(0o700)
     permission = {"*": "deny" if args.prompt is not None else "ask",
                   "bash": {"*": "deny" if args.prompt is not None else "ask",
-                           f"ACTION=status {cli}": "allow"}}
+                           f"ACTION=status {cli}": "allow", f"ACTION=ack {cli}": "allow"}}
     config = {
         "model": f"{PROVIDER}/{args.model}",
         "small_model": f"{PROVIDER}/{args.model}",

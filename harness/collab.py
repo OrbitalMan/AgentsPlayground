@@ -68,9 +68,7 @@ def post(state, agent, owner, workflow=None):
         target = env("LEAD_TO")
         if target and (not was_lead or target == agent or not settings.valid_agent(target)):
             raise Refused("LEAD_TO= hands your own lead to another participant; you are not the lead or named yourself")
-        header = st.end_session(state, agent, subject or "session end", automatic=False)
-        if target:
-            state["lead"] = target
+        header = st.end_session(state, agent, subject or "session end", automatic=False, lead_to=target or None)
         if text.strip():
             st.append(state, agent, "STATUS", "handoff notes", text, workflow=workflow)
         return header

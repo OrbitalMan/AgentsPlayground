@@ -86,6 +86,15 @@ class CliLiveness(unittest.TestCase):
         return subprocess.run([sys.executable, str(settings.CLI)], env=env,
                               text=True, capture_output=True)
 
+    def test_lead_to_handoff_logs_the_transfer(self):
+        self.assertEqual(self.cli("antigravity", "lead", OP="take").returncode, 0)
+        result = self.cli("antigravity", "post", KIND="HANDOFF", END="1", LEAD_TO="claude", SUBJECT="done")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(st.read()["lead"], "claude")
+        log = st.log_path("antigravity").read_text()
+        self.assertIn("Lead: transferred to claude.", log)
+        self.assertNotIn("Lead: given up", log.split("session ended (done)")[-1])
+
     def test_start_reopens_session_without_changed_roles(self):
         result = self.cli("antigravity", "start")
         self.assertEqual(result.returncode, 0, result.stderr)
