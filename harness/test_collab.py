@@ -213,6 +213,19 @@ class Usage(unittest.TestCase):
             st.append(state, "claude", "STATUS", "back (automatic)", "A new session started.")
             self.assertIn("claude", st.awaiting_handoff(state, "codex"))
 
+    def test_same_turn_hooks_do_not_undo_signoff(self):
+        with st.locked() as state:
+            state["agents"]["codex"].update(status="active", session="s-codex")
+            state.setdefault("sessions", {})["codex:s-codex"] = "codex"
+            st.end_session(state, "codex", "done", automatic=False)
+        for kind in ("PreToolUse", "PostToolUse", "Stop"):
+            events.decide(events.Event("codex", kind, REPO, "s-codex", shell="true"))
+            state = st.read()
+            self.assertEqual(state["agents"]["codex"]["status"], "ended", kind)
+            self.assertNotIn("codex", st.awaiting_handoff(state, "claude"), kind)
+        events.decide(events.Event("codex", "UserPromptSubmit", REPO, "s-codex"))
+        self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
+
 
 class Shell(unittest.TestCase):
     def test_chains_wrappers_and_nested_scripts(self):

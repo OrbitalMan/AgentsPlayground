@@ -57,10 +57,18 @@ def agent_pid():
     return pid
 
 
+RETURN_KINDS = ("SessionStart", "UserPromptSubmit", "PreInvocation")
+
+
 def touch(state, event, force=False):
     """Heartbeat, at most once a minute; announces a return after a sign-off (rule 1.7)."""
     info = state["agents"].get(event.agent, {})
     if st.session_conflicts(info, event.session) or st.platform_usage_paused(state, event.agent):
+        return
+    # The signing-off session's remaining hooks in that turn (tool calls, Stop) are not a return;
+    # a new prompt there, or any event from another session, cancels the sign-off.
+    if (info.get("status") == "ended" and event.session and event.session == info.get("session")
+            and event.kind not in RETURN_KINDS):
         return
     if (not force and info.get("status") == "active" and (info.get("session") or not event.session)
             and time.time() - info.get("last_seen", 0) < 60):
