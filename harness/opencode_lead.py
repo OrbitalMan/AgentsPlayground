@@ -150,10 +150,9 @@ def lead_session(args, board, cwd, executable, directory):
             info = state["agents"].get(args.agent, {})
             if info.get("status") == "active" and info.get("session") == session:
                 reason = "OpenCode exited" if status == 0 else "OpenCode run failed or stopped"
-                # automatic_end still releases the role when the log was changed outside the CLI.
+                # automatic_end still releases the role when it cannot write the HANDOFF entry.
                 message = st.automatic_end(state, args.agent, reason) or (
-                    f"OpenCode lead: signed off ({reason}); its log was changed outside the CLI, "
-                    "so no HANDOFF entry was written")
+                    f"OpenCode lead: signed off ({reason}); no HANDOFF entry was written")
                 info.pop("launcher_pid", None)
         # Reported after the state is saved: after a hang-up stderr may be gone.
         if message:

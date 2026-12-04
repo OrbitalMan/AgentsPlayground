@@ -143,10 +143,15 @@ class MultiBoard(unittest.TestCase):
         result = events.decide(events.Event("claude", "PreToolUse", str(self.a), shell=foreign))
         self.assertIn("active board (a)", result.advice)
         self.ok(self.cli(self.a, "claude", "slot", OP="claim"))
-        self.assertIn("held by claude on a", self.cli(self.b, "codex", "slot", OP="claim").stderr)
-        self.ok(self.cli(self.b, "codex", "post", KIND="HANDOFF", END="1"))
-        self.assertEqual(state.host_slot_read(), {"board": "a", "holder": "claude"})
+        taken = self.cli(self.b, "codex", "slot", OP="claim")
+        self.ok(taken)
+        self.assertIn("warning: the build slot was held by claude on a", taken.stderr)
+        self.assertEqual(state.host_slot_read(), {"board": "b", "holder": "codex"})
+        codex_log = next((self.logs / "b" / "workflows" / "default").glob("codex-*.md")).read_text()
+        self.assertIn("Taken from claude (a) while active.", codex_log)
         self.ok(self.cli(self.a, "claude", "post", KIND="HANDOFF", END="1"))
+        self.assertEqual(state.host_slot_read(), {"board": "b", "holder": "codex"})
+        self.ok(self.cli(self.b, "codex", "post", KIND="HANDOFF", END="1"))
         self.assertIsNone(state.host_slot_read()["holder"])
 
     def test_hooks_never_bind_and_late_end_reaches_the_bound_sibling(self):
@@ -166,9 +171,12 @@ class MultiBoard(unittest.TestCase):
             info["lead"] = first
             info["acks"][second] = 1
         self.ok(self.cli(self.a, first, "slot", OP="claim"))
-        denied = self.cli(self.a, first, "post", KIND="STATUS", SUBJECT="Impersonation",
-                          data="fixture", CLAUDECODE="1", COLLAB_SESSION="beta", COLLAB_AGENT=first)
-        self.assertIn(f"bound participant ({second})", denied.stderr)
+        mismatched = self.cli(self.a, first, "post", KIND="STATUS", SUBJECT="Declared ID",
+                              data="fixture", CLAUDECODE="1", COLLAB_SESSION="beta", COLLAB_AGENT=first)
+        self.ok(mismatched)
+        self.assertIn(f"warning: this native session is bound participant {second}", mismatched.stderr)
+        first_log = next((self.logs / "a" / "workflows" / "default").glob(f"{first}-*.md")).read_text()
+        self.assertIn("identity note (ACTION=post)", first_log)
         allowed = self.cli(self.a, second, "post", KIND="STATUS", SUBJECT="Exact ID",
                            data="fixture", CLAUDECODE="1", COLLAB_SESSION="beta")
         self.ok(allowed)

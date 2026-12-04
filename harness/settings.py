@@ -299,13 +299,16 @@ def claim_path(path):
 
 
 def shell_identity():
-    """Recognize native session markers. A display identity alone grants nothing."""
+    """Recognize native session markers, as (platform, session ID). Attribution only: a mismatch
+    with the declared AGENT is warned about, never refused."""
     if "COLLAB_OPENCODE_SESSION" in os.environ:
         return "opencode", os.environ["COLLAB_OPENCODE_SESSION"]
     if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_TOOL_CALL_ID"):
         return "codex", os.environ.get("CODEX_THREAD_ID", "")
     if os.environ.get("CLAUDECODE"):
-        return "claude", os.environ.get("COLLAB_SESSION", "")
+        # Claude Code sets CLAUDE_CODE_SESSION_ID in Bash and hook subprocesses; it equals the
+        # hook payload's session_id, so no hook has to export COLLAB_SESSION first.
+        return "claude", os.environ.get("COLLAB_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if any(key.startswith(("ANTIGRAVITY", "AGY_")) for key in os.environ):
         return "antigravity", os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("AGY_CONVERSATION_ID", "")
     if os.environ.get("COLLAB_AGENT") or os.environ.get("COLLAB_SESSION"):

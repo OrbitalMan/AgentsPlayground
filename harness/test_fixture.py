@@ -9,7 +9,7 @@ from pathlib import Path
 def workspace():
     # A test started by a desktop agent is still an isolated simulated environment.
     for key in list(os.environ):
-        if key in {"CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "CLAUDECODE", "COLLAB_AGENT", "COLLAB_SESSION",
+        if key in {"CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "COLLAB_AGENT", "COLLAB_SESSION",
                    "COLLAB_OPENCODE_SESSION", "BOARD", "WORKFLOW"} or key.startswith(("ANTIGRAVITY", "AGY_")):
             os.environ.pop(key)
     fixture = tempfile.TemporaryDirectory(prefix="collab-test-")

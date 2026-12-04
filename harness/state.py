@@ -22,7 +22,15 @@ HEADER = re.compile(r"^### \d{2}:\d{2} \S+ — (?P<name>[\w-]+) \((?P<role>lead|
 
 
 class Refused(Exception):
-    """A request the rules do not allow; the message says what to do instead."""
+    """Malformed input (an unknown kind, a missing subject, a forbidden term); nothing is written."""
+
+
+# Conflicts the CLI notes instead of refusing; collab.main prints each as "warning: ..." on stderr.
+WARNINGS = []
+
+
+def warn(message):
+    WARNINGS.append(message)
 
 
 def empty():
@@ -282,7 +290,8 @@ def departed_after_signoff(state, agent):
         if hashlib.sha256(data).hexdigest() != state["log_hashes"].get(rel_log_key(path)):
             return False
         for line in reversed(data.decode("utf-8", "replace").splitlines()):
-            if not line.startswith("### ") or line.endswith(": STATUS handoff notes"):
+            # The CLI's follow-ups to a sign-off (its notes, an identity note) do not undo it.
+            if not line.startswith("### ") or re.search(r": STATUS (handoff notes|identity note \(ACTION=\S+\))$", line):
                 continue
             match = HEADER.match(line)
             return bool(match and line[match.end():].startswith(" session ended (")
@@ -531,9 +540,13 @@ def append(state, agent, kind, subject, body, workflow=None):
     text = f"{lead}{header}\n" + (f"\n{body.strip()}\n" if body.strip() else "")
     key = rel_log_key(path)
     recorded = state.setdefault("log_hashes", {}).get(key)
-    if path.exists() and recorded and hashlib.sha256(path.read_bytes()).hexdigest() != recorded:
-        raise Refused(f"{key} was changed outside the CLI; the lead checks it (ACTION=verify) and "
-                      f"accepts it with ACTION=verify ACCEPT=1")
+    found = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() and recorded else recorded
+    if found != recorded:
+        # Appended anyway; the entry itself records the change, since hooks have no visible stderr.
+        note = (f"Note: {key} was changed outside the CLI (recorded sha256 {recorded[:12]}, "
+                f"found {found[:12]}); appended anyway.")
+        warn(f"{key} was changed outside the CLI; this entry records it (ACTION=verify shows it)")
+        text = text.rstrip("\n") + f"\n\n{note}\n"
     with open(path, "a", encoding="utf-8") as log:
         log.write(text)
     state.setdefault("log_hashes", {})[key] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -552,8 +565,8 @@ def end_session(state, agent, reason, automatic, recipient=None, lead_to=None):
     lead_to = lead_to or recipient
     was_lead = state["lead"] == agent
     lines = []
-    # The slot is released only after the HANDOFF is written: a refused append (a log changed
-    # outside the CLI) must leave the agent holding everything it held.
+    # The slot is released only after the HANDOFF is written: a refused append (malformed input)
+    # must leave the agent holding everything it held.
     slot = host_slot_read()
     holds_slot = slot_held_by(slot, settings.BOARD, agent)
     if holds_slot:
@@ -577,7 +590,7 @@ def end_session(state, agent, reason, automatic, recipient=None, lead_to=None):
     body = (reason_body(automatic) + "\n\n" + "\n".join(lines)).strip()
     if holds_slot:
         # The host lock is taken before the HANDOFF is written: a busy lock fails with nothing
-        # written, and a refused append leaves the slot as it was.
+        # written, and a refused (malformed) append leaves the slot as it was.
         with host_slot_locked() as host:
             header = append(state, agent, "HANDOFF", subject, body)
             if slot_held_by(host, settings.BOARD, agent):
@@ -614,11 +627,11 @@ def transfer_work(state, agent, recipient):
 
 
 def automatic_end(state, agent, reason, recipient=None):
-    """end_session for hooks and launchers; returns its header, or None when the log was refused."""
+    """end_session for hooks and launchers; returns its header, or None when the entry was refused."""
     try:
         return end_session(state, agent, reason, automatic=True, recipient=recipient)
     except Refused:
-        # If the log was changed outside the CLI, release the state without overwriting it.
+        # The entry was refused (a forbidden term in the reason): end the session without it.
         release_host_slot(settings.BOARD, agent)
         transfer_work(state, agent, recipient)
         info = state["agents"].setdefault(agent, {})

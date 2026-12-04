@@ -82,10 +82,9 @@ class CliLiveness(unittest.TestCase):
         with st.locked() as state:
             st.end_session(state, "antigravity", "done", automatic=False)
 
-    def cli(self, agent, action, **options):
-        env = {**os.environ, "AGENT": agent, "ACTION": action, "OWNER": "0",
-               "CODEX_THREAD_ID": "", **options}
-        return subprocess.run([sys.executable, str(settings.CLI)], env=env,
+    def cli(self, agent, action, input="", **options):
+        env = {**os.environ, "AGENT": agent, "ACTION": action, "CODEX_THREAD_ID": "", **options}
+        return subprocess.run([sys.executable, str(settings.CLI)], env=env, input=input,
                               text=True, capture_output=True)
 
     def test_lead_to_handoff_logs_the_transfer(self):
@@ -105,40 +104,150 @@ class CliLiveness(unittest.TestCase):
         self.assertIsNone(state["lead"])
         self.assertIsNone(st.host_slot_read()["holder"])
 
-    def test_lead_take_reopens_session_and_protects_active_lead(self):
+    def test_lead_take_from_an_active_lead_warns_and_records(self):
         result = self.cli("antigravity", "lead", OP="take")
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.cli("antigravity", "slot", OP="claim")
         self.assertEqual(result.returncode, 0, result.stderr)
         result = self.cli("codex", "lead", OP="take")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("antigravity leads and is active", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: antigravity leads and is active", result.stderr)
+        self.assertIn("Taken from antigravity while active.", st.log_path("codex").read_text())
         state = st.read()
         self.assertTrue(st.alive(state, "antigravity"))
-        self.assertEqual(state["lead"], "antigravity")
+        self.assertEqual(state["lead"], "codex")
         self.assertEqual(st.host_slot_read()["holder"], "antigravity")
 
-    def test_cannot_reopen_before_usage_reset(self):
-        with st.locked() as state:
-            state["agents"]["antigravity"]["usage_handoff"] = {"resets_at": time.time() + 3600}
+    def test_start_clears_a_usage_pause(self):
         for action in ("start", "lead"):
             with self.subTest(action=action):
+                with st.locked() as state:
+                    state["agents"]["antigravity"]["usage_handoff"] = {"resets_at": time.time() + 3600}
                 result = self.cli("antigravity", action, OP="take")
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("usage limit", result.stderr)
-        state = st.read()
-        self.assertEqual(state["agents"]["antigravity"]["status"], "ended")
-        self.assertIsNone(state["lead"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("warning: this platform signed off at its usage limit", result.stderr)
+                self.assertIn("Usage pause cleared (antigravity).", st.log_path("antigravity").read_text())
+                info = st.read()["agents"]["antigravity"]
+                self.assertEqual(info["status"], "active")
+                self.assertNotIn("usage_handoff", info)
+        self.assertEqual(st.read()["lead"], "antigravity")
 
-    def test_cannot_take_lead_with_conflicting_session(self):
+    def test_lead_take_with_conflicting_session_binds_nothing(self):
         with st.locked() as state:
             st.heartbeat(state, "codex", "original")
         result = self.cli("codex", "lead", OP="take", CODEX_THREAD_ID="other")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("another session", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: another session is active for codex", result.stderr)
+        self.assertIn("Session not bound: another session is active for codex.", st.log_path("codex").read_text())
         state = st.read()
         self.assertEqual(state["agents"]["codex"]["session"], "original")
-        self.assertIsNone(state["lead"])
+        self.assertNotIn("codex:other", state["sessions"])
+        self.assertEqual(state["lead"], "codex")
+
+    def test_identity_mismatch_acts_as_declared_agent_and_records(self):
+        with st.locked() as state:
+            st.heartbeat(state, "claude", "s-claude")
+        result = self.cli("codex", "post", KIND="STATUS", SUBJECT="note", CLAUDECODE="1",
+                          COLLAB_SESSION="", CLAUDE_CODE_SESSION_ID="s-claude", input="body")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: this native session is claude", result.stderr)
+        log = st.log_path("codex").read_text()
+        self.assertIn("Codex (helper): STATUS note", log)
+        self.assertIn("identity note (ACTION=post)", log)
+        self.assertEqual(st.read()["sessions"].get("claude:s-claude"), "claude")
+
+    def test_claude_identity_falls_back_to_the_session_id(self):
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "x"}):
+            os.environ.pop("COLLAB_SESSION", None)
+            self.assertEqual(settings.shell_identity(), ("claude", "x"))
+            os.environ["COLLAB_SESSION"] = "declared"
+            self.assertEqual(settings.shell_identity(), ("claude", "declared"))
+        self.assertNotIn("COLLAB_SESSION", os.environ)
+
+    def test_claude_start_binds_its_session_id(self):
+        result = self.cli("claude-ui", "start", CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="native-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(st.read()["sessions"]["claude:native-1"], "claude-ui")
+
+    def test_status_and_watch_run_without_agent(self):
+        for action in ("status", "watch-snapshot", "watch-report", "watch-dir"):
+            result = self.cli("", action)
+            self.assertEqual(result.returncode, 0, (action, result.stderr))
+        self.assertEqual(self.cli("", "post", KIND="STATUS", SUBJECT="x").returncode, 2)
+        self.assertEqual(self.cli("bogus!", "status").returncode, 2)
+
+    def test_helper_conflicts_warn_and_record(self):
+        target = os.path.join(REPO, "crates", "held.rs")
+        with st.locked() as state:
+            state["lead"] = "claude"
+            st.heartbeat(state, "claude")
+            state["claims"][st.norm(target)] = "claude"
+        set_host_slot("claude")
+        claim =self.cli("codex", "claim", PATHS=target)
+        self.assertEqual(claim.returncode, 0, claim.stderr)
+        self.assertIn("warning: only the lead (claude) assigns files", claim.stderr)
+        self.assertIn("held.rs was held by claude, who is active", claim.stderr)
+        self.assertEqual(st.read()["claims"][st.norm(target)], "codex")
+        self.assertIn("taken from claude.", st.log_path("codex").read_text())
+        release = self.cli("codex", "release", ALL="1", FROM="claude")
+        self.assertEqual(release.returncode, 0, release.stderr)
+        slot = self.cli("codex", "slot", OP="claim")
+        self.assertEqual(slot.returncode, 0, slot.stderr)
+        self.assertIn("warning: only the lead (claude) takes or hands out the build slot", slot.stderr)
+        self.assertEqual(st.host_slot_read()["holder"], "codex")
+        self.assertIn("Taken by a helper; lead: claude.", st.log_path("codex").read_text())
+        with st.log_path("codex").open("a") as handle:
+            handle.write("tampered\n")
+        accept = self.cli("codex", "verify", ACCEPT="1")
+        self.assertEqual(accept.returncode, 0, accept.stderr)
+        self.assertIn("warning: only the lead (claude) accepts a changed log", accept.stderr)
+        self.assertIn("Accepted by a helper; lead: claude.", st.log_path("codex").read_text())
+        give = self.cli("codex", "lead", OP="give", TO="codex")
+        self.assertEqual(give.returncode, 0, give.stderr)
+        self.assertIn("Handed over by a helper; lead was claude.", st.log_path("codex").read_text())
+        self.assertEqual(st.read()["lead"], "codex")
+
+    def test_claim_inside_a_folder_claim_carves_it_out(self):
+        folder, inner, sibling = (os.path.join(REPO, "crates", *p) for p in ((), ("a.rs",), ("b.rs",)))
+        with st.locked() as state:
+            st.heartbeat(state, "claude")
+            state["claims"][st.norm(folder)] = "claude"
+        result = self.cli("codex", "claim", PATHS=inner)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("crates was held by claude, who is active", result.stderr)
+        state = st.read()
+        self.assertEqual(st.claim_owner(state, inner), "codex")
+        self.assertEqual(st.claim_owner(state, sibling), "claude")
+        self.assertRegex(st.log_path("codex").read_text(), r"a\.rs carved out of claude's claim on \S*crates\.")
+
+    def test_identity_note_after_signoff_keeps_the_signoff(self):
+        with st.locked() as state:
+            st.heartbeat(state, "claude", "s-claude")
+            st.heartbeat(state, "claude-2", "s-other")
+        result = self.cli("claude", "post", KIND="HANDOFF", END="1", SUBJECT="done",
+                          CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="s-other")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("bound participant claude-2", result.stderr)
+        self.assertIn("identity note (ACTION=post)", st.log_path("claude").read_text().splitlines()[-3])
+        with st.locked() as state:
+            state["agents"]["claude"].update(status="active", last_seen=0)
+            self.assertTrue(st.departed_after_signoff(state, "claude"))
+            self.assertNotIn("claude", st.awaiting_handoff(state, "claude-2"))
+        self.assertIn("claude [default]: ended (logged handoff)", self.cli("", "status").stdout)
+
+    def test_post_lint_warns_and_keeps_the_entry(self):
+        findings = self.cli("codex", "post", KIND="FINDINGS", SUBJECT="review", input="no location here")
+        self.assertEqual(findings.returncode, 0, findings.stderr)
+        self.assertIn("warning: FINDINGS need a file:line", findings.stderr)
+        question = self.cli("codex", "post", KIND="QUESTION", SUBJECT="which one?", input="pick one")
+        self.assertEqual(question.returncode, 0, question.stderr)
+        self.assertIn("warning: a QUESTION names who should answer", question.stderr)
+        log = st.log_path("codex").read_text()
+        self.assertIn("no location here", log)
+        self.assertIn("pick one", log)
+        self.assertEqual(self.cli("codex", "post", KIND="STATUS", SUBJECT="x", input="").returncode, 1)
+        self.assertEqual(self.cli("codex", "post", KIND="DONE", SUBJECT="", input="body").returncode, 1)
 
 
 class Usage(unittest.TestCase):
@@ -291,16 +400,20 @@ class Usage(unittest.TestCase):
         events.decide(events.Event("codex", "UserPromptSubmit", tempfile.mkdtemp(), "s-codex"))
         self.assertEqual(st.read()["agents"]["codex"]["status"], "active")
 
-    def test_refused_signoff_keeps_the_build_slot(self):
+    def test_signoff_on_a_changed_log_records_it(self):
         set_host_slot("claude")
         with st.locked() as state:
             st.append(state, "claude", "STATUS", "a", "one")
         with open(st.log_path("claude"), "a") as handle:
             handle.write("forged\n")
-        with self.assertRaises(st.Refused):
-            with st.locked() as state:
-                st.end_session(state, "claude", "done", automatic=False)
-        self.assertEqual(st.host_slot_read()["holder"], "claude")
+        st.WARNINGS.clear()
+        with st.locked() as state:
+            st.end_session(state, "claude", "done", automatic=False)
+        self.assertIsNone(st.host_slot_read()["holder"])
+        self.assertTrue(any("changed outside the CLI" in w for w in st.WARNINGS))
+        log = st.log_path("claude").read_text()
+        self.assertIn("forged", log)
+        self.assertRegex(log, r"session ended \(done\)[\s\S]*changed outside the CLI \(recorded sha256 [0-9a-f]{12}, found [0-9a-f]{12}\); appended anyway")
 
     def test_old_handoff_in_another_workflow_is_not_a_signoff(self):
         with st.locked() as state:
@@ -548,11 +661,16 @@ class Misc(unittest.TestCase):
     def test_lead_rules(self):
         env = {**os.environ, "AGENT": "codex", "ACTION": "lead", "OP": "take"}
         run = subprocess.run([sys.executable, str(settings.CLI)], env=env, input="", capture_output=True, text=True)
-        self.assertIn("hands the lead over", run.stderr)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("warning: claude leads and is active", run.stderr)
+        self.assertEqual(st.read()["lead"], "codex")
+        self.assertIn("Taken from claude while active.", st.log_path("codex").read_text())
         with st.locked() as state:
+            state["lead"] = "claude"
             state["agents"]["claude"]["status"] = "ended"
         run = subprocess.run([sys.executable, str(settings.CLI)], env=env, input="", capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("warning", run.stderr)
         self.assertEqual(st.read()["lead"], "codex")
 
 
@@ -775,7 +893,7 @@ class MultiParticipants(unittest.TestCase):
         reset(lead="claude", alive=())
 
     def cli(self, agent, action, stdin_text="", **options):
-        env = {**os.environ, "AGENT": agent, "ACTION": action, "OWNER": "0",
+        env = {**os.environ, "AGENT": agent, "ACTION": action,
                "CODEX_THREAD_ID": "", **options}
         return subprocess.run([sys.executable, str(settings.CLI)], env=env,
                               input=stdin_text, text=True, capture_output=True)
@@ -859,7 +977,7 @@ class Watching(unittest.TestCase):
                 st.heartbeat(state, agent, workflow=wf)
 
     def run_cli(self, agent, action, stdin_text="", **options):
-        env = {**os.environ, "AGENT": agent, "ACTION": action, "OWNER": "0", "CODEX_THREAD_ID": "", **options}
+        env = {**os.environ, "AGENT": agent, "ACTION": action, "CODEX_THREAD_ID": "", **options}
         return subprocess.run([sys.executable, str(settings.CLI)], env=env, input=stdin_text,
                               text=True, capture_output=True)
 

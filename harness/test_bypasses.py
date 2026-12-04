@@ -294,7 +294,7 @@ class Table(unittest.TestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertEqual(st.read()["lead"], "claude")
 
-    def test_tampered_log_is_not_laundered(self):
+    def test_tampered_log_is_recorded_not_laundered(self):
         import subprocess
         seed()
         env = {**os.environ, "AGENT": "codex", "ACTION": "post", "KIND": "STATUS", "SUBJECT": "a"}
@@ -302,7 +302,15 @@ class Table(unittest.TestCase):
         with open(st.log_path("codex"), "a") as handle:
             handle.write("forged\n")
         again = subprocess.run([sys.executable, CLI], env=env, input="two", capture_output=True, text=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("warning: ", again.stderr)
         self.assertIn("changed outside the CLI", again.stderr)
+        log = st.log_path("codex").read_text()
+        self.assertIn("forged", log)
+        self.assertRegex(log, r"two\n\nNote: \S+ was changed outside the CLI \(recorded sha256 [0-9a-f]{12}, "
+                              r"found [0-9a-f]{12}\); appended anyway")
+        verify = subprocess.run([sys.executable, CLI], env={**env, "ACTION": "verify"}, capture_output=True, text=True)
+        self.assertIn("logs match", verify.stdout)
 
     def test_corrupt_state_raises_for_the_fallback(self):
         seed()

@@ -63,8 +63,11 @@ class OpenCodeLead(unittest.TestCase):
             self.assertEqual(shell_tool.returncode, 0, shell_tool.stderr)
             self.assertIn("lead opencode-test", shell_tool.stdout)
             self.assertEqual(self.cli("opencode-test", "ack", **identity).returncode, 0)
-            self.assertIn("native session", self.cli("codex", "start", **identity, OWNER="1").stderr)
-            self.assertIn("bound participant", self.cli("opencode-other", "ack", **identity).stderr)
+            self.assertIn("warning: this native session is opencode", self.cli("codex", "start", **identity).stderr)
+            self.assertIn("warning: this native session is bound participant opencode-test",
+                          self.cli("opencode-other", "ack", **identity).stderr)
+            self.assertEqual(state.read()["sessions"][f"opencode:{identity['COLLAB_OPENCODE_SESSION']}"],
+                             "opencode-test")
             return 0
 
         result, messages, calls = self.launch(run)
@@ -103,11 +106,12 @@ class OpenCodeLead(unittest.TestCase):
             info["agents"]["opencode-test"]["launcher_pid"] = self.dead_pid()
             self.assertFalse(state.alive(info, "opencode-test"))
 
-    def test_active_lead_is_preserved(self):
+    def test_active_lead_is_taken_with_a_warning(self):
         self.assertEqual(self.cli("claude", "lead", OP="take").returncode, 0)
-        result, messages, calls = self.launch(None)
-        self.assertEqual((result, calls), (1, 0), messages)
-        self.assertEqual(state.read()["lead"], "claude")
+        result, messages, calls = self.launch(lambda *args: 0)
+        self.assertEqual((result, calls), (0, 1), messages)
+        self.assertIn("Taken from claude while active.", "".join(
+            p.read_text() for p in (Path(BOARD_PATH) / "workflows" / "eval").glob("opencode-test-*.md")))
 
     def test_preflight_failure_leaves_board_alone(self):
         result, messages, calls = self.launch(None, check=ValueError("model missing"))
